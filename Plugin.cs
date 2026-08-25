@@ -105,6 +105,32 @@ public sealed class Plugin : IDalamudPlugin
         return string.IsNullOrWhiteSpace(collapsed) ? name.Trim() : collapsed;
     }
 
+    // Certains croupiers tiers (ex: l'addon "PNX") affichent les totaux de main sous forme
+    // d'icones de chiffres FFXIV (zone Unicode privee 0xE060 a 0xE069 = '0' a '9') au lieu de
+    // chiffres ASCII normaux, typiquement dans des crochets comme "[⟨icone⟩]". On les decode en
+    // chiffres ASCII des la reception du message pour que toutes les regex numeriques existantes
+    // fonctionnent normalement dessus, sans avoir a les dupliquer pour ce format.
+    private static string DecodePnxDigitIcons(string text)
+    {
+        var hasIcon = false;
+        foreach (var ch in text)
+        {
+            if (ch >= '' && ch <= '') { hasIcon = true; break; }
+        }
+        if (!hasIcon)
+            return text;
+
+        var sb = new System.Text.StringBuilder(text.Length);
+        foreach (var ch in text)
+        {
+            if (ch >= '' && ch <= '')
+                sb.Append((char)('0' + (ch - '')));
+            else
+                sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
     private readonly List<string> _pendingRoundQueue = new();
     private List<string> _activeRoundQueue = new();
     private int _activeQueueIndex = 0;
@@ -144,6 +170,30 @@ public sealed class Plugin : IDalamudPlugin
     // Resultat de manche : "<nom>: <total> - Win/Bust/Loss/Push/Blackjack" + montant optionnel.
     private static readonly Regex ResultLineRegex = new(
         @"^(?<name>.+?):\s*\d{1,2}\s*-\s*(?<outcome>Win|Bust|Loss|Push|Blackjack)(?:\s*\(\s*(?:won\s*)?(?<amount>[\d,\.]+)\s*(?:gil)?\s*\))?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // ===== Regles specifiques au croupier tiers "PNX" (Reis Silverquill vu en jeu) =====
+    // Grammaire de messages completement differente de celle geree ci-dessus (pas de bannieres
+    // "=== X's turn ===", pas de "<nom>: total - Win"). Les totaux de main y sont donnes en
+    // icones-chiffres (decodees par DecodePnxDigitIcons avant d'atteindre ces regex).
+
+    // "Here are your start cards <Nom>! " : annonce le debut de manche pour ce joueur.
+    private static readonly Regex PnxStartCardsRegex = new(
+        @"start cards (?<name>[A-Za-zÀ-ÿ'\-]+(?:\s+[A-Za-zÀ-ÿ'\-]+)*)!",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // "<Nom> [<total>] vs <carte_visible_du_croupier> ...it/tand/ouble...?" ou variante generique
+    // "Score [<total>] vs <carte> ..." (utilisee pour les prompts suivants du meme joueur, ex.
+    // apres un hit). Le "|" separe deux totaux possibles pour une main "soft" (As haut/bas), a
+    // l'image de "9 or 19" chez d'autres croupiers.
+    private static readonly Regex PnxTurnPromptRegex = new(
+        @"^(?<name>.+?)\s*\[(?<val>\d{1,2})(?:\s*\|\s*(?<val2>\d{1,2}))?\]\s*vs\s*(?<dealer>\d{1,2})\b",
+        RegexOptions.Compiled);
+
+    // "| <Nom> [<total>] won <montant> Gil!" / "| <Nom> [<total>] draws!" / perte (phrasing exact
+    // non confirme par un log reel a ce jour, a affiner si un faux negatif est signale).
+    private static readonly Regex PnxResultLineRegex = new(
+        @"^\|\s*(?<name>.+?)\s*\[[^\]]*\]\s*(?:won\s*(?<amount>[\d,\.]+)\s*Gil!|(?<draw>draws)!|(?<loss>lost|loses|busts?)\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // "You currently have a bank balance of 7,250,000 gil." (tell recu suite a une commande) :
@@ -374,7 +424,7 @@ public sealed class Plugin : IDalamudPlugin
     // (au lieu des 5 parametres separes des versions precedentes).
     private void OnChatMessage(IHandleableChatMessage chatMessage)
     {
-        var text = chatMessage.Message.TextValue;
+        var text = DecodePnxDigitIcons(chatMessage.Message.TextValue);
         var chatType = chatMessage.LogKind;
 
         var looksLikeBlackjack = DiagnosticKeywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
@@ -419,6 +469,40 @@ public sealed class Plugin : IDalamudPlugin
             }
 
             Log.Information($"[BlackjackAdvisor] [{chatType}] Resultat de manche : {resultName} -> {outcome}");
+            return;
+        }
+
+        // A-2b) Resultat de manche format PNX : "| <nom> [<total>] won <montant> Gil!" / "draws!" / perte.
+        var pnxResultMatch = PnxResultLineRegex.Match(text);
+        if (pnxResultMatch.Success)
+        {
+            var pnxResultName = pnxResultMatch.Groups["name"].Value.Trim();
+            _lastActivityUtc = DateTime.UtcNow;
+
+            string pnxOutcome;
+            if (pnxResultMatch.Groups["amount"].Success) pnxOutcome = "Win";
+            else if (pnxResultMatch.Groups["draw"].Success) pnxOutcome = "Push";
+            else pnxOutcome = "Loss";
+
+            if (IsLocalPlayerSubstring(pnxResultName))
+            {
+                var pnxAmountRaw = pnxResultMatch.Groups["amount"].Success ? pnxResultMatch.Groups["amount"].Value : null;
+
+                var pnxSignature = $"{pnxResultName}|{pnxOutcome}|{pnxAmountRaw}";
+                var pnxNow = DateTime.UtcNow;
+                if (pnxSignature == _lastResultSignature && pnxNow - _lastResultUtc < ResultDedupWindow)
+                {
+                    Log.Information($"[BlackjackAdvisor] (PNX) Resultat de manche ignore (doublon detecte) : {pnxSignature}");
+                }
+                else
+                {
+                    _lastResultSignature = pnxSignature;
+                    _lastResultUtc = pnxNow;
+                    HandleMyRoundResult(pnxOutcome, pnxAmountRaw);
+                }
+            }
+
+            Log.Information($"[BlackjackAdvisor] [{chatType}] (PNX) Resultat de manche : {pnxResultName} -> {pnxOutcome}");
             return;
         }
 
@@ -481,6 +565,27 @@ public sealed class Plugin : IDalamudPlugin
                 _lastAdvice = T("advice_waiting_hand");
             }
             Log.Information($"[BlackjackAdvisor] [{chatType}] Donne annoncee pour : {name} (moi = {isMineDealing})");
+            return;
+        }
+
+        // A0b) Variante PNX : "Here are your start cards <nom>! ".
+        var pnxStartMatch = PnxStartCardsRegex.Match(text);
+        if (pnxStartMatch.Success)
+        {
+            var pnxStartName = pnxStartMatch.Groups["name"].Value.Trim();
+            _pendingRoundQueue.Add(pnxStartName);
+            _lastActivityUtc = DateTime.UtcNow;
+
+            if (IsLocalPlayerSubstring(pnxStartName))
+            {
+                _lastPlayerHand = T("waiting_ellipsis");
+                _lastPlayerTotal = 0;
+                _lastDealerValue = 0;
+                _lastDealerCard = "-";
+                _lastAdvice = T("advice_waiting_hand");
+            }
+
+            Log.Information($"[BlackjackAdvisor] [{chatType}] (PNX) Cartes de depart annoncees pour : {pnxStartName}");
             return;
         }
 
@@ -585,6 +690,53 @@ public sealed class Plugin : IDalamudPlugin
                 }
                 Log.Information($"[BlackjackAdvisor] [{chatType}] Tour/donne detecte : {_lastTurnPlayer} (moi = {isMine})");
             }
+        }
+
+        // A2b) Prompt de tour format PNX : "<Nom> [<total>] vs <carte_croupier> ...?" (ou "Score
+        // [...]" pour un prompt suivant du meme joueur, ex. apres un hit). Cette seule ligne donne
+        // a la fois le changement de tour ET les valeurs necessaires au conseil, contrairement aux
+        // autres croupiers geres plus haut qui les separent sur plusieurs messages.
+        var pnxTurnMatch = PnxTurnPromptRegex.Match(text);
+        if (pnxTurnMatch.Success)
+        {
+            _lastActivityUtc = DateTime.UtcNow;
+            var pnxName = pnxTurnMatch.Groups["name"].Value.Trim();
+            var isScoreAlias = pnxName.Equals("Score", StringComparison.OrdinalIgnoreCase);
+
+            if (!isScoreAlias)
+            {
+                var isMinePnx = IsLocalPlayerSubstring(pnxName);
+                _isMyTurn = isMinePnx;
+                _lastTurnPlayer = isMinePnx ? (PlayerState.CharacterName ?? pnxName) : pnxName;
+            }
+
+            var dealerValuePnx = int.Parse(pnxTurnMatch.Groups["dealer"].Value);
+            RecordDealerForAntiCheat(dealerValuePnx);
+
+            if (_isMyTurn)
+            {
+                var isSoftPnx = pnxTurnMatch.Groups["val2"].Success;
+                var totalPnx = isSoftPnx ? int.Parse(pnxTurnMatch.Groups["val2"].Value) : int.Parse(pnxTurnMatch.Groups["val"].Value);
+                var allowSurrenderPnx = text.Contains("surrender", StringComparison.OrdinalIgnoreCase);
+                var allowInsurancePnx = text.Contains("insurance", StringComparison.OrdinalIgnoreCase);
+
+                _lastPlayerHand = T("hand_no_cards");
+                _lastPlayerTotal = totalPnx;
+                _lastDealerCard = dealerValuePnx == 11 ? "A" : dealerValuePnx.ToString();
+                _lastDealerValue = dealerValuePnx;
+                _lastIsSoft = isSoftPnx;
+                _lastIsPair = false;
+                _lastParseMode = "pnx";
+                _lastAdvice = ComposeAdvice(totalPnx, dealerValuePnx, isSoftPnx, false, null, allowSurrenderPnx, allowInsurancePnx);
+
+                Log.Information($"[BlackjackAdvisor] [{chatType}] (PNX) Total={totalPnx}{(isSoftPnx ? " (soft)" : "")} vs Croupier={dealerValuePnx} -> {_lastAdvice}");
+            }
+            else
+            {
+                Log.Information($"[BlackjackAdvisor] (diag PNX) Prompt de tour ignore (_isMyTurn=false, tour connu=\"{_lastTurnPlayer}\") : \"{text}\"");
+            }
+
+            return;
         }
 
         // B) Extraction generique via les symboles de carte.
