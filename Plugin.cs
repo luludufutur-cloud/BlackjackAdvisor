@@ -971,7 +971,15 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        if (_activeQueueIndex < _activeRoundQueue.Count && GetRanks(handStr).Count == 2)
+        // Le repli "par position dans la file" n'est fiable QUE pendant la phase de resolution/reveal
+        // du croupier (_inDealerResolution) : c'est le seul moment ou le croupier revele les mains de
+        // chaque joueur dans l'ordre de la table sans forcement repeter leur nom. En dehors de cette
+        // phase (donc pendant le tour normal d'un joueur), une banniere explicite de tour ("X's turn")
+        // vient deja de determiner correctement qui joue (cf. bloc A2) ; utiliser ce repli ici ecraserait
+        // a tort ce resultat avec une file perimee, provenant du round PRECEDENT (elle n'est
+        // rafraichie qu'a la PROCHAINE phase de resolution), et pouvait faire croire que ce n'etait pas
+        // ton tour alors que ca l'etait.
+        if (_inDealerResolution && _activeQueueIndex < _activeRoundQueue.Count && GetRanks(handStr).Count == 2)
         {
             var queuedName = _activeRoundQueue[_activeQueueIndex];
             _lastTurnPlayer = queuedName;
