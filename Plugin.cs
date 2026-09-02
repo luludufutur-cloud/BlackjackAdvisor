@@ -46,6 +46,7 @@ public sealed class Plugin : IDalamudPlugin
     private static readonly TimeSpan BustFlashDuration = TimeSpan.FromSeconds(8);
 
     private string? _lastExportPath = null;
+    private string? _lastSessionExportPath = null;
     private int? _lastRecordedDealerValue = null;
     private string? _currentRoundDealerUpCategory = null;
 
@@ -82,6 +83,30 @@ public sealed class Plugin : IDalamudPlugin
 
     private bool _inDealerResolution = false;
     private string? _dealerPersonaName = null;
+
+    // Tampon (taille bornee) des dernieres lignes de chat liees au blackjack mais non
+    // reconnues par aucun format supporte. Alimente aux memes endroits que les Log.Warning
+    // "(diag)" existants. Sert la commande /bjdiag : plutot que de demander a l'utilisateur
+    // de retrouver ces lignes lui-meme dans /xllog (ce qui defile trop vite pour etre lu), la
+    // commande les copie directement dans le presse-papier, pretes a etre collees dans le chat.
+    private readonly List<string> _unrecognizedLines = new();
+    private const int MaxUnrecognizedLines = 25;
+
+    private void RecordUnrecognizedLine(string text)
+    {
+        _unrecognizedLines.Add($"[{DateTime.Now:HH:mm:ss}] {text}");
+        if (_unrecognizedLines.Count > MaxUnrecognizedLines)
+            _unrecognizedLines.RemoveRange(0, _unrecognizedLines.Count - MaxUnrecognizedLines);
+    }
+
+    // Instantane des compteurs cumules (persistants entre sessions) pris au demarrage du
+    // plug-in, pour pouvoir afficher/exporter des stats "cette session seulement" en plus des
+    // stats "depuis toujours" deja affichees. Sans ca, impossible de savoir si une bonne ou
+    // mauvaise serie vient de la session en cours ou traine depuis des semaines.
+    private long _sessionStartNetGil = 0;
+    private int _sessionStartRoundsPlayed = 0;
+    private int _sessionStartBustCount = 0;
+    private readonly DateTime _sessionStartUtc = DateTime.Now;
 
     // Cle utilisee dans Configuration.DealerStatsByName quand le nom du croupier n'a pas
     // encore pu etre determine (avant la premiere banniere de resolution vue).
@@ -256,6 +281,10 @@ public sealed class Plugin : IDalamudPlugin
         MigrateLegacyDealerStats();
         MergeDealerStatsByNormalizedName();
 
+        _sessionStartNetGil = _config.NetGil;
+        _sessionStartRoundsPlayed = _config.RoundsPlayed;
+        _sessionStartBustCount = _config.BustCount;
+
         ChatGui.ChatMessage += OnChatMessage;
         PluginInterface.UiBuilder.Draw += DrawOverlay;
         PluginInterface.UiBuilder.OpenMainUi += ShowOverlay;
@@ -263,6 +292,10 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.AddHandler("/bj", new CommandInfo(OnCommand)
         {
             HelpMessage = "Affiche/masque l'overlay Blackjack Advisor. | Show/hide the Blackjack Advisor overlay."
+        });
+        CommandManager.AddHandler("/bjdiag", new CommandInfo(OnDiagCommand)
+        {
+            HelpMessage = "Copie dans le presse-papier les dernieres lignes de chat non reconnues (pour signaler un bug). | Copies the last unrecognized chat lines to the clipboard (for bug reports)."
         });
     }
 
@@ -273,6 +306,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.OpenMainUi -= ShowOverlay;
         PluginInterface.UiBuilder.OpenConfigUi -= ShowOverlay;
         CommandManager.RemoveHandler("/bj");
+        CommandManager.RemoveHandler("/bjdiag");
         SaveConfig(force: true);
     }
 
@@ -291,6 +325,43 @@ public sealed class Plugin : IDalamudPlugin
         _overlayVisible = !_overlayVisible;
         _config.OverlayVisible = _overlayVisible;
         SaveConfig(force: true);
+    }
+
+    // Diagnostic pour signaler un croupier/format non supporte sans avoir a fouiller /xllog
+    // soi-meme (le log defile trop vite pour etre lu en jeu). Copie les dernieres lignes non
+    // reconnues dans le presse-papier ET les ecrit dans un fichier (secours si le presse-papier
+    // n'est pas accessible depuis ce contexte), puis previent dans le chat.
+    private void OnDiagCommand(string command, string args)
+    {
+        if (_unrecognizedLines.Count == 0)
+        {
+            ChatGui.Print("[BlackjackAdvisor] Aucune ligne non reconnue depuis le demarrage du plug-in.");
+            return;
+        }
+
+        var dump = string.Join("\n", _unrecognizedLines);
+        try
+        {
+            ImGui.SetClipboardText(dump);
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "[BlackjackAdvisor] Echec de la copie dans le presse-papier.");
+        }
+
+        try
+        {
+            var dir = PluginInterface.GetPluginConfigDirectory();
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, $"blackjack_diag_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
+            File.WriteAllText(path, dump);
+            ChatGui.Print($"[BlackjackAdvisor] {_unrecognizedLines.Count} ligne(s) non reconnue(s) copiee(s) dans le presse-papier (et sauvegardees dans {path}).");
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "[BlackjackAdvisor] Echec de l'ecriture du fichier de diagnostic.");
+            ChatGui.Print($"[BlackjackAdvisor] {_unrecognizedLines.Count} ligne(s) non reconnue(s) copiee(s) dans le presse-papier.");
+        }
     }
 
     private void SaveConfig(bool force = false)
@@ -424,6 +495,9 @@ public sealed class Plugin : IDalamudPlugin
         ["bank_balance"] = ("Solde bancaire connu : {0} gil", "Known bank balance: {0} gil"),
         ["net_balance"] = ("Bilan net estime (cumul entre sessions) : {0}{1} gil", "Estimated net balance (cumulative across sessions): {0}{1} gil"),
         ["rounds_played"] = ("Manches jouees : {0}  |  Bust : {1}", "Rounds played: {0}  |  Busts: {1}"),
+        ["session_stats"] = ("Cette session : {0}{1} gil  |  {2} manche(s)  |  {3} bust", "This session: {0}{1} gil  |  {2} round(s)  |  {3} busts"),
+        ["export_session_button"] = ("Exporter le resume de session (texte)", "Export session summary (text)"),
+        ["last_session_export"] = ("Dernier resume exporte : {0}", "Last summary exported: {0}"),
         ["net_disclaimer"] = ("(estimation basee sur les mises/resultats detectes ; le solde bancaire ci-dessus, si connu, est plus fiable)",
                                "(estimate based on detected bets/results; the bank balance above, if known, is more reliable)"),
         ["stand_now"] = ("Si tu restes : {0:F0}% victoire / {1:F0}% egalite / {2:F0}% defaite", "If you stand: {0:F0}% win / {1:F0}% push / {2:F0}% loss"),
@@ -908,6 +982,7 @@ public sealed class Plugin : IDalamudPlugin
         else if (looksLikeBlackjack)
         {
             Log.Warning($"[BlackjackAdvisor] (diag) Message lie au blackjack non reconnu sur le canal [{chatType}] : \"{text}\"");
+            RecordUnrecognizedLine(text);
         }
         else if (BetNoiseMarkers.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase)))
         {
@@ -918,6 +993,7 @@ public sealed class Plugin : IDalamudPlugin
         else if (BetDiagnosticKeywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase)))
         {
             Log.Warning($"[BlackjackAdvisor] (diag mise) Ligne liee a une mise non reconnue sur le canal [{chatType}] : \"{text}\"");
+            RecordUnrecognizedLine(text);
         }
     }
 
@@ -1396,6 +1472,53 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    // Resume texte de la session en cours (depuis le lancement du plug-in), en plus des stats
+    // cumulees entre sessions deja affichees dans l'overlay. Permet a l'utilisateur de suivre sa
+    // performance soiree par soiree sans avoir a faire le calcul mental (cumul actuel - cumul au
+    // demarrage) ni a fouiller le log Dalamud brut.
+    private void ExportSessionSummary()
+    {
+        try
+        {
+            var dir = PluginInterface.GetPluginConfigDirectory();
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, $"blackjack_session_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
+
+            var sessionNetGil = _config.NetGil - _sessionStartNetGil;
+            var sessionRounds = _config.RoundsPlayed - _sessionStartRoundsPlayed;
+            var sessionBust = _config.BustCount - _sessionStartBustCount;
+            var duration = DateTime.Now - _sessionStartUtc;
+
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("=== Blackjack Advisor - Resume de session ===");
+            sb.AppendLine($"Debut de session : {_sessionStartUtc:yyyy-MM-dd HH:mm:ss}");
+            sb.AppendLine($"Duree : {duration:hh\\hmm}");
+            sb.AppendLine();
+            sb.AppendLine("--- Cette session ---");
+            sb.AppendLine($"Manches jouees : {sessionRounds}");
+            sb.AppendLine($"Bust : {sessionBust}{(sessionRounds > 0 ? $" ({100.0 * sessionBust / sessionRounds:F0}%)" : "")}");
+            sb.AppendLine($"Bilan net estime : {(sessionNetGil >= 0 ? "+" : "")}{sessionNetGil:N0} gil");
+            sb.AppendLine();
+            sb.AppendLine("--- Cumul depuis toujours ---");
+            sb.AppendLine($"Manches jouees : {_config.RoundsPlayed}");
+            sb.AppendLine($"Bust : {_config.BustCount}{(_config.RoundsPlayed > 0 ? $" ({100.0 * _config.BustCount / _config.RoundsPlayed:F0}%)" : "")}");
+            sb.AppendLine($"Bilan net estime : {(_config.NetGil >= 0 ? "+" : "")}{_config.NetGil:N0} gil");
+            if (_config.LastKnownBankBalance.HasValue)
+                sb.AppendLine($"Dernier solde bancaire connu : {_config.LastKnownBankBalance.Value:N0} gil");
+            sb.AppendLine();
+            sb.AppendLine("(estimation basee sur les mises/resultats detectes dans le chat ; peut deriver du solde reel)");
+
+            File.WriteAllText(path, sb.ToString());
+            _lastSessionExportPath = path;
+            Log.Information($"[BlackjackAdvisor] Resume de session exporte : {path}");
+        }
+        catch (Exception ex)
+        {
+            _lastSessionExportPath = "(echec de l'export, voir /xllog)";
+            Log.Error(ex, "[BlackjackAdvisor] Echec de l'export du resume de session.");
+        }
+    }
+
     private static List<string> GetRanks(string handStr)
     {
         var result = new List<string>();
@@ -1647,6 +1770,14 @@ public sealed class Plugin : IDalamudPlugin
                 _config.RoundsPlayed > 0 ? $"{_config.BustCount} ({100.0 * _config.BustCount / _config.RoundsPlayed:F0}%)" : _config.BustCount.ToString()));
             ImGui.TextDisabled(T("net_disclaimer"));
 
+            var sessionNetGil = _config.NetGil - _sessionStartNetGil;
+            var sessionRounds = _config.RoundsPlayed - _sessionStartRoundsPlayed;
+            var sessionBust = _config.BustCount - _sessionStartBustCount;
+            var sessionColor = sessionNetGil >= 0
+                ? new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f)
+                : new System.Numerics.Vector4(0.9f, 0.4f, 0.4f, 1f);
+            ImGui.TextColored(sessionColor, T("session_stats", sessionNetGil >= 0 ? "+" : "", sessionNetGil.ToString("N0"), sessionRounds, sessionBust));
+
             var standOutcome = EstimateOutcome(_lastPlayerTotal, _lastDealerValue);
             var optimalOutcome = GetOptimalOutcomeCached(_lastPlayerTotal, _lastIsSoft, _lastDealerValue);
             if (standOutcome.HasValue)
@@ -1702,6 +1833,13 @@ public sealed class Plugin : IDalamudPlugin
                 }
                 if (_lastExportPath != null)
                     ImGui.TextWrapped(T("last_export", _lastExportPath));
+
+                if (ImGui.Button(T("export_session_button")))
+                {
+                    ExportSessionSummary();
+                }
+                if (_lastSessionExportPath != null)
+                    ImGui.TextWrapped(T("last_session_export", _lastSessionExportPath));
 
                 if (ImGui.Button(T("reset_history")))
                 {
