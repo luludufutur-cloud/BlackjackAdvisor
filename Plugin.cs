@@ -203,6 +203,16 @@ public sealed class Plugin : IDalamudPlugin
         @"Dealing\s+(?<name>[A-Za-zÀ-ÿ'\-]+(?:\s+[A-Za-zÀ-ÿ'\-]+)*)['’]s\s+Hand\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // "Your Hand: [<total>] vs. [<carte_croupier>] Dealer. Would you like to Hit, Stand or Double
+    // Down?" : la seule ligne de ce croupier qui donne a la fois le total du joueur ET la carte
+    // visible du croupier. Sans regex dediee, la carte du croupier n'etait jamais extraite pour ce
+    // format : l'extraction numerique generique (bloc C) ne capture que ce qui suit immediatement
+    // le mot-cle "hand", donc uniquement le total du joueur ("Hand: [14]") — le "[5]" du croupier,
+    // trop loin de ce mot-cle, restait ignore et le croupier affichait 0.
+    private static readonly Regex PhoenixHandVsDealerRegex = new(
+        @"Your\s+Hand:\s*\[(?<val>\d{1,2})(?:\s*or\s*(?<val2>\d{1,2}))?\]\s*vs\.?\s*\[(?<dealer>\d{1,2})\]\s*Dealer",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     // "You currently have a bank balance of 7,250,000 gil." (tell recu suite a une commande) :
     // bien plus fiable que notre estimation deduite des lignes de resultat.
     private static readonly Regex BankBalanceRegex = new(
@@ -797,6 +807,43 @@ public sealed class Plugin : IDalamudPlugin
             else
             {
                 Log.Information($"[BlackjackAdvisor] (diag PNX) Prompt de tour ignore (_isMyTurn=false, tour connu=\"{_lastTurnPlayer}\") : \"{text}\"");
+            }
+
+            return;
+        }
+
+        // A2c) Format "Phoenix Blackjack" : "Your Hand: [<total>] vs. [<carte_croupier>] Dealer. ...".
+        // Complete le suivi de tour deja etabli ailleurs (bannieres "X's Turn"/"Dealing X's Hand") en
+        // fournissant la carte visible du croupier, qu'aucune autre ligne de ce format n'associe au
+        // mot-cle "hand" attendu par l'extraction numerique generique (bloc C).
+        var phoenixHandMatch = PhoenixHandVsDealerRegex.Match(text);
+        if (phoenixHandMatch.Success)
+        {
+            _lastActivityUtc = DateTime.UtcNow;
+            var dealerValPhoenix = int.Parse(phoenixHandMatch.Groups["dealer"].Value);
+            RecordDealerForAntiCheat(dealerValPhoenix);
+
+            if (_isMyTurn)
+            {
+                var isSoftPhoenix = phoenixHandMatch.Groups["val2"].Success;
+                var totalPhoenix = isSoftPhoenix ? int.Parse(phoenixHandMatch.Groups["val2"].Value) : int.Parse(phoenixHandMatch.Groups["val"].Value);
+                var allowSurrenderPhoenix = text.Contains("surrender", StringComparison.OrdinalIgnoreCase);
+                var allowInsurancePhoenix = text.Contains("insurance", StringComparison.OrdinalIgnoreCase);
+
+                _lastPlayerHand = T("hand_no_cards");
+                _lastPlayerTotal = totalPhoenix;
+                _lastDealerCard = dealerValPhoenix == 11 ? "A" : dealerValPhoenix.ToString();
+                _lastDealerValue = dealerValPhoenix;
+                _lastIsSoft = isSoftPhoenix;
+                _lastIsPair = false;
+                _lastParseMode = "phoenix";
+                _lastAdvice = ComposeAdvice(totalPhoenix, dealerValPhoenix, isSoftPhoenix, false, null, allowSurrenderPhoenix, allowInsurancePhoenix);
+
+                Log.Information($"[BlackjackAdvisor] [{chatType}] (Phoenix) Total={totalPhoenix}{(isSoftPhoenix ? " (soft)" : "")} vs Croupier={dealerValPhoenix} -> {_lastAdvice}");
+            }
+            else
+            {
+                Log.Information($"[BlackjackAdvisor] (diag Phoenix) Prompt ignore (_isMyTurn=false, tour connu=\"{_lastTurnPlayer}\") : \"{text}\"");
             }
 
             return;
