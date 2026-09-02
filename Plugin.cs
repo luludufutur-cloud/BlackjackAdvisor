@@ -196,6 +196,13 @@ public sealed class Plugin : IDalamudPlugin
         @"^\|\s*(?<name>.+?)\s*\[[^\]]*\]\s*(?:won\s*(?<amount>[\d,\.]+)\s*Gil!|(?<draw>draws)!|(?<loss>lost|loses|busts?)\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // ===== Regles specifiques au croupier tiers "Phoenix Blackjack" =====
+    // "───[Dealing <Nom>'s Hand]───" (decore de caracteres de dessin de boite) : annonce le debut
+    // du tour de ce joueur precis. Equivalent du A0 "Dealing Cards for <nom>" pour ce croupier.
+    private static readonly Regex DealingHandRegex = new(
+        @"Dealing\s+(?<name>[A-Za-zÀ-ÿ'\-]+(?:\s+[A-Za-zÀ-ÿ'\-]+)*)['’]s\s+Hand\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     // "You currently have a bank balance of 7,250,000 gil." (tell recu suite a une commande) :
     // bien plus fiable que notre estimation deduite des lignes de resultat.
     private static readonly Regex BankBalanceRegex = new(
@@ -210,6 +217,17 @@ public sealed class Plugin : IDalamudPlugin
 
     // Lignes narratives frequentes autour des mises, reconnues pour ne pas polluer le diag.
     private static readonly string[] BetNoiseMarkers = { "collecting bets", "betting range", "bets pushed", "have their bets" };
+
+    // Lignes purement narratives/decoratives observees chez certains croupiers (ex: "Phoenix
+    // Blackjack") qui n'apportent aucune information exploitable (regles de table rappelees en
+    // debut de session, banniere de titre, message de remerciement, blague/RP). Reconnues pour ne
+    // pas polluer le diag avec des avertissements sur des lignes qui ne seront jamais "supportees"
+    // car elles ne contiennent rien a extraire.
+    private static readonly string[] BlackjackFlavorNoiseMarkers =
+    {
+        "phoenix blackjack", "dealer stands on", "natural blackjack", "dealer on [", "dealer on:",
+        "dealer busted with", "having me as your dealer", "luck at first hand"
+    };
 
     public Plugin()
     {
@@ -429,6 +447,19 @@ public sealed class Plugin : IDalamudPlugin
 
         var looksLikeBlackjack = DiagnosticKeywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
 
+        // A-4) "You hand over X gil." (remise physique de la mise, formulation avec "hand" au sens
+        // de "remettre" et non "main de cartes") : sans cette sortie anticipee, le mot "hand" suivi
+        // du premier chiffre du montant (ex: "hand over 1,000,000" -> "1") declenchait a tort
+        // l'extraction numerique generique (bloc C) avec un faux total de main "1". Sans impact
+        // observe jusqu'ici (toujours ignore car _isMyTurn=false au moment ou ce message apparait),
+        // mais un vrai faux positif si jamais ce message survient pendant le tour du joueur local.
+        if (text.Contains("you hand over", StringComparison.OrdinalIgnoreCase) && text.Contains("gil", StringComparison.OrdinalIgnoreCase))
+        {
+            _lastActivityUtc = DateTime.UtcNow;
+            Log.Information($"[BlackjackAdvisor] [{chatType}] Remise de mise (ignoree, sans impact) : \"{text}\"");
+            return;
+        }
+
         // A-3) Solde bancaire connu (tell) : bien plus fiable que notre estimation.
         var balanceMatch = BankBalanceRegex.Match(text);
         if (balanceMatch.Success)
@@ -589,6 +620,30 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
+        // A0c) Variante Phoenix Blackjack : "───[Dealing <nom>'s Hand]───". Detection explicite du
+        // changement de tour pour ce format (auparavant non reconnue, le plugin "devinait" bien par
+        // chance via un etat laisse par le message precedent, mais sans garantie de fiabilite).
+        var dealingHandMatch = DealingHandRegex.Match(text);
+        if (dealingHandMatch.Success)
+        {
+            var dealingHandName = dealingHandMatch.Groups["name"].Value.Trim();
+            _pendingRoundQueue.Add(dealingHandName);
+            var isMineDealingHand = IsLocalPlayerSubstring(dealingHandName);
+            _isMyTurn = isMineDealingHand;
+            _lastTurnPlayer = isMineDealingHand ? (PlayerState.CharacterName ?? dealingHandName) : dealingHandName;
+            _lastActivityUtc = DateTime.UtcNow;
+            if (isMineDealingHand)
+            {
+                _lastPlayerHand = T("waiting_ellipsis");
+                _lastPlayerTotal = 0;
+                _lastDealerValue = 0;
+                _lastDealerCard = "-";
+                _lastAdvice = T("advice_waiting_hand");
+            }
+            Log.Information($"[BlackjackAdvisor] [{chatType}] (Phoenix) Donne annoncee pour : {dealingHandName} (moi = {isMineDealingHand})");
+            return;
+        }
+
         // A1) Recapitulatif "<nom>'s hand is <n>." sans cartes.
         var recapMatch = RecapNameHandRegex.Match(text);
         if (recapMatch.Success)
@@ -690,6 +745,14 @@ public sealed class Plugin : IDalamudPlugin
                 }
                 Log.Information($"[BlackjackAdvisor] [{chatType}] Tour/donne detecte : {_lastTurnPlayer} (moi = {isMine})");
             }
+
+            // Sans ce retour, le message continuait a etre teste par les blocs suivants (A2b, B, C)
+            // qui ne matchaient jamais pour une banniere de tour/resolution deja traitee ici, et
+            // finissait quand meme logue comme "non reconnu" (WRN) en D : un meme message produisait
+            // alors DEUX lignes de log contradictoires (une INFO confirmant la detection, une WRN
+            // pretendant l'inverse), ce qui a induit l'utilisateur en erreur en pensant que le plugin
+            // ne reconnaissait pas ces lignes alors qu'il les traitait deja correctement.
+            return;
         }
 
         // A2b) Prompt de tour format PNX : "<Nom> [<total>] vs <carte_croupier> ...?" (ou "Score
@@ -854,7 +917,13 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         // D) Rien n'a matche.
-        if (looksLikeBlackjack)
+        if (looksLikeBlackjack && BlackjackFlavorNoiseMarkers.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase)))
+        {
+            // Narration/decoration connue et sans impact (regles de table, banniere de titre,
+            // remerciements...) : pas la peine de logger un avertissement pour ca.
+            Log.Information($"[BlackjackAdvisor] [{chatType}] Narration/decoration connue (ignoree, sans impact) : \"{text}\"");
+        }
+        else if (looksLikeBlackjack)
         {
             Log.Warning($"[BlackjackAdvisor] (diag) Message lie au blackjack non reconnu sur le canal [{chatType}] : \"{text}\"");
         }
@@ -998,6 +1067,15 @@ public sealed class Plugin : IDalamudPlugin
 
         cleaned = Regex.Replace(cleaned, @"Dealing\s+", "", RegexOptions.IgnoreCase);
         cleaned = cleaned.Trim(' ', '=', '\u2605', '\u2606', '\t', '\r', '\n', '-', '>', ',');
+
+        // Certains croupiers tiers (ex: "Phoenix Blackjack") decorent leurs bannieres avec des
+        // caracteres de dessin de boite ("\u2500", "\u2501", "\u2502", "\", "/") et des crochets ("[", "]") au lieu
+        // du simple "=" deja gere ci-dessus (ex: " \u2500\u2500\u2500[Dealer's Turn]\u2500\u2500\u2500 " ou " \u2500\u2500\u2500[Kritweaver
+        // Traalh's Hand]\u2500\u2500\u2500 "). Sans ce nettoyage supplementaire, ces caracteres restaient colles au
+        // nom capture (persona croupier "\u2500\u2500\u2500[Dealer" au lieu de "Dealer", nom de joueur "\u2500\u2500\u2500[Untel"
+        // au lieu de "Untel"), ce qui fragmentait inutilement les cles de stats anti-triche et
+        // polluait l'affichage/les logs.
+        cleaned = cleaned.Trim(' ', '\u2500', '\u2501', '\u2502', '\\', '/', '[', ']', '\t', '\r', '\n', '-', '>', ',');
 
         return string.IsNullOrWhiteSpace(cleaned) ? T("unknown_name") : cleaned;
     }
