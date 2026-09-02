@@ -71,6 +71,14 @@ public sealed class Plugin : IDalamudPlugin
     private DateTime _lastActivityUtc = DateTime.MinValue;
     private static readonly TimeSpan InactivityThreshold = TimeSpan.FromSeconds(90);
 
+    // Cache pour EstimateOptimalOutcome : cet appel reconstruit tout un arbre de decision
+    // hit/stand recursif (PlayerBestOutcome) avec une nouvelle table de memoisation a CHAQUE
+    // appel. DrawOverlay() etant appele a chaque frame ImGui (potentiellement 60x/seconde) alors
+    // que (total, soft, carte croupier) ne change en realite qu'a chaque nouveau message de chat
+    // (quelques fois par manche), recalculer cet arbre a chaque frame etait un gaspillage pur.
+    private (int total, bool isSoft, int dealerValue)? _optimalOutcomeCacheKey;
+    private (double win, double push, double lose)? _optimalOutcomeCacheValue;
+
     private bool _inDealerResolution = false;
     private string? _dealerPersonaName = null;
 
@@ -318,7 +326,14 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!hasLegacyData)
         {
-            _config.Version = 2;
+            // Ne JAMAIS retrograder une version deja plus recente (ex: 3, apres la migration
+            // v2->v3 de normalisation des noms) : sans ce garde-fou, cette methode remettait
+            // Version a 2 a CHAQUE lancement du plugin (meme pour un utilisateur deja a jour),
+            // ce qui forcait MergeDealerStatsByNormalizedName a reparcourir inutilement tout
+            // DealerStatsByName a chaque demarrage (aucun impact visible pour l'utilisateur,
+            // juste du travail gaspille).
+            if (_config.Version < 2)
+                _config.Version = 2;
             return;
         }
 
@@ -591,21 +606,7 @@ public sealed class Plugin : IDalamudPlugin
         var dealingForMatch = DealingForRegex.Match(text);
         if (dealingForMatch.Success)
         {
-            var name = dealingForMatch.Groups["name"].Value.Trim();
-            _pendingRoundQueue.Add(name);
-            var isMineDealing = IsLocalPlayerSubstring(name);
-            _isMyTurn = isMineDealing;
-            _lastTurnPlayer = name;
-            _lastActivityUtc = DateTime.UtcNow;
-            if (isMineDealing)
-            {
-                _lastPlayerHand = T("waiting_ellipsis");
-                _lastPlayerTotal = 0;
-                _lastDealerValue = 0;
-                _lastDealerCard = "-";
-                _lastAdvice = T("advice_waiting_hand");
-            }
-            Log.Information($"[BlackjackAdvisor] [{chatType}] Donne annoncee pour : {name} (moi = {isMineDealing})");
+            BeginNewPlayerTurn(dealingForMatch.Groups["name"].Value.Trim(), chatType, "");
             return;
         }
 
@@ -613,20 +614,7 @@ public sealed class Plugin : IDalamudPlugin
         var pnxStartMatch = PnxStartCardsRegex.Match(text);
         if (pnxStartMatch.Success)
         {
-            var pnxStartName = pnxStartMatch.Groups["name"].Value.Trim();
-            _pendingRoundQueue.Add(pnxStartName);
-            _lastActivityUtc = DateTime.UtcNow;
-
-            if (IsLocalPlayerSubstring(pnxStartName))
-            {
-                _lastPlayerHand = T("waiting_ellipsis");
-                _lastPlayerTotal = 0;
-                _lastDealerValue = 0;
-                _lastDealerCard = "-";
-                _lastAdvice = T("advice_waiting_hand");
-            }
-
-            Log.Information($"[BlackjackAdvisor] [{chatType}] (PNX) Cartes de depart annoncees pour : {pnxStartName}");
+            BeginNewPlayerTurn(pnxStartMatch.Groups["name"].Value.Trim(), chatType, "(PNX) ");
             return;
         }
 
@@ -636,21 +624,7 @@ public sealed class Plugin : IDalamudPlugin
         var dealingHandMatch = DealingHandRegex.Match(text);
         if (dealingHandMatch.Success)
         {
-            var dealingHandName = dealingHandMatch.Groups["name"].Value.Trim();
-            _pendingRoundQueue.Add(dealingHandName);
-            var isMineDealingHand = IsLocalPlayerSubstring(dealingHandName);
-            _isMyTurn = isMineDealingHand;
-            _lastTurnPlayer = isMineDealingHand ? (PlayerState.CharacterName ?? dealingHandName) : dealingHandName;
-            _lastActivityUtc = DateTime.UtcNow;
-            if (isMineDealingHand)
-            {
-                _lastPlayerHand = T("waiting_ellipsis");
-                _lastPlayerTotal = 0;
-                _lastDealerValue = 0;
-                _lastDealerCard = "-";
-                _lastAdvice = T("advice_waiting_hand");
-            }
-            Log.Information($"[BlackjackAdvisor] [{chatType}] (Phoenix) Donne annoncee pour : {dealingHandName} (moi = {isMineDealingHand})");
+            BeginNewPlayerTurn(dealingHandMatch.Groups["name"].Value.Trim(), chatType, "(Phoenix) ");
             return;
         }
 
@@ -786,29 +760,9 @@ public sealed class Plugin : IDalamudPlugin
             var dealerValuePnx = int.Parse(pnxTurnMatch.Groups["dealer"].Value);
             RecordDealerForAntiCheat(dealerValuePnx);
 
-            if (_isMyTurn)
-            {
-                var isSoftPnx = pnxTurnMatch.Groups["val2"].Success;
-                var totalPnx = isSoftPnx ? int.Parse(pnxTurnMatch.Groups["val2"].Value) : int.Parse(pnxTurnMatch.Groups["val"].Value);
-                var allowSurrenderPnx = text.Contains("surrender", StringComparison.OrdinalIgnoreCase);
-                var allowInsurancePnx = text.Contains("insurance", StringComparison.OrdinalIgnoreCase);
-
-                _lastPlayerHand = T("hand_no_cards");
-                _lastPlayerTotal = totalPnx;
-                _lastDealerCard = dealerValuePnx == 11 ? "A" : dealerValuePnx.ToString();
-                _lastDealerValue = dealerValuePnx;
-                _lastIsSoft = isSoftPnx;
-                _lastIsPair = false;
-                _lastParseMode = "pnx";
-                _lastAdvice = ComposeAdvice(totalPnx, dealerValuePnx, isSoftPnx, false, null, allowSurrenderPnx, allowInsurancePnx);
-
-                Log.Information($"[BlackjackAdvisor] [{chatType}] (PNX) Total={totalPnx}{(isSoftPnx ? " (soft)" : "")} vs Croupier={dealerValuePnx} -> {_lastAdvice}");
-            }
-            else
-            {
-                Log.Information($"[BlackjackAdvisor] (diag PNX) Prompt de tour ignore (_isMyTurn=false, tour connu=\"{_lastTurnPlayer}\") : \"{text}\"");
-            }
-
+            var isSoftPnx = pnxTurnMatch.Groups["val2"].Success;
+            var totalPnx = isSoftPnx ? int.Parse(pnxTurnMatch.Groups["val2"].Value) : int.Parse(pnxTurnMatch.Groups["val"].Value);
+            ApplyMyTurnNumericAdvice(totalPnx, isSoftPnx, dealerValuePnx, text, "pnx", chatType, "PNX");
             return;
         }
 
@@ -823,29 +777,9 @@ public sealed class Plugin : IDalamudPlugin
             var dealerValPhoenix = int.Parse(phoenixHandMatch.Groups["dealer"].Value);
             RecordDealerForAntiCheat(dealerValPhoenix);
 
-            if (_isMyTurn)
-            {
-                var isSoftPhoenix = phoenixHandMatch.Groups["val2"].Success;
-                var totalPhoenix = isSoftPhoenix ? int.Parse(phoenixHandMatch.Groups["val2"].Value) : int.Parse(phoenixHandMatch.Groups["val"].Value);
-                var allowSurrenderPhoenix = text.Contains("surrender", StringComparison.OrdinalIgnoreCase);
-                var allowInsurancePhoenix = text.Contains("insurance", StringComparison.OrdinalIgnoreCase);
-
-                _lastPlayerHand = T("hand_no_cards");
-                _lastPlayerTotal = totalPhoenix;
-                _lastDealerCard = dealerValPhoenix == 11 ? "A" : dealerValPhoenix.ToString();
-                _lastDealerValue = dealerValPhoenix;
-                _lastIsSoft = isSoftPhoenix;
-                _lastIsPair = false;
-                _lastParseMode = "phoenix";
-                _lastAdvice = ComposeAdvice(totalPhoenix, dealerValPhoenix, isSoftPhoenix, false, null, allowSurrenderPhoenix, allowInsurancePhoenix);
-
-                Log.Information($"[BlackjackAdvisor] [{chatType}] (Phoenix) Total={totalPhoenix}{(isSoftPhoenix ? " (soft)" : "")} vs Croupier={dealerValPhoenix} -> {_lastAdvice}");
-            }
-            else
-            {
-                Log.Information($"[BlackjackAdvisor] (diag Phoenix) Prompt ignore (_isMyTurn=false, tour connu=\"{_lastTurnPlayer}\") : \"{text}\"");
-            }
-
+            var isSoftPhoenix = phoenixHandMatch.Groups["val2"].Success;
+            var totalPhoenix = isSoftPhoenix ? int.Parse(phoenixHandMatch.Groups["val2"].Value) : int.Parse(phoenixHandMatch.Groups["val"].Value);
+            ApplyMyTurnNumericAdvice(totalPhoenix, isSoftPhoenix, dealerValPhoenix, text, "phoenix", chatType, "Phoenix");
             return;
         }
 
@@ -1068,6 +1002,70 @@ public sealed class Plugin : IDalamudPlugin
                 bestIndex = idx;
         }
         return bestIndex;
+    }
+
+    // Facteur commun aux annonces de debut de tour/donne pour UN joueur precis, quel que soit le
+    // format du croupier ("Dealing Cards for X", "Here are your start cards X!", "Dealing X's
+    // Hand"...) : ajoute le joueur a la file d'attente du round, met a jour le tour courant et,
+    // si c'est le joueur local, reinitialise l'affichage en attente de sa prochaine main. Evite de
+    // dupliquer ce bloc identique dans chacun des blocs de reconnaissance par format.
+    private void BeginNewPlayerTurn(string name, string chatType, string logPrefix)
+    {
+        // Garde-fou defensif : _pendingRoundQueue n'est videe que lorsqu'une banniere de
+        // resolution du croupier est detectee (cf. bloc A2). Pour un format de croupier futur qui
+        // n'annoncerait jamais explicitement son tour de resolution de cette maniere, la file
+        // grossirait sans jamais etre videe au fil d'une longue session de jeu. Une table de
+        // blackjack n'a jamais des dizaines de joueurs simultanes, donc une file trop longue ne
+        // peut etre que le symptome de ce cas — on la retaille pour ne garder que les entrees
+        // recentes plutot que de laisser une liste grossir indefiniment.
+        const int maxPendingQueueSize = 30;
+        if (_pendingRoundQueue.Count >= maxPendingQueueSize)
+            _pendingRoundQueue.RemoveRange(0, _pendingRoundQueue.Count - maxPendingQueueSize + 1);
+
+        _pendingRoundQueue.Add(name);
+        var isMine = IsLocalPlayerSubstring(name);
+        _isMyTurn = isMine;
+        _lastTurnPlayer = isMine ? (PlayerState.CharacterName ?? name) : name;
+        _lastActivityUtc = DateTime.UtcNow;
+
+        if (isMine)
+        {
+            _lastPlayerHand = T("waiting_ellipsis");
+            _lastPlayerTotal = 0;
+            _lastDealerValue = 0;
+            _lastDealerCard = "-";
+            _lastAdvice = T("advice_waiting_hand");
+        }
+
+        Log.Information($"[BlackjackAdvisor] [{chatType}] {logPrefix}Donne annoncee pour : {name} (moi = {isMine})");
+    }
+
+    // Facteur commun aux formats de croupier ou une seule ligne de chat donne a la fois le total
+    // du joueur ET la carte visible du croupier (PNX, Phoenix Blackjack...) : si c'est bien le
+    // tour du joueur local, calcule et applique le conseil ; sinon logue simplement que la ligne a
+    // ete ignoree (elle concerne un autre joueur). Evite de dupliquer ce bloc identique pour
+    // chaque nouveau format de ce type.
+    private void ApplyMyTurnNumericAdvice(int total, bool isSoft, int dealerValue, string text, string parseMode, string chatType, string tag)
+    {
+        if (!_isMyTurn)
+        {
+            Log.Information($"[BlackjackAdvisor] (diag {tag}) Prompt ignore (_isMyTurn=false, tour connu=\"{_lastTurnPlayer}\") : \"{text}\"");
+            return;
+        }
+
+        var allowSurrender = text.Contains("surrender", StringComparison.OrdinalIgnoreCase);
+        var allowInsurance = text.Contains("insurance", StringComparison.OrdinalIgnoreCase);
+
+        _lastPlayerHand = T("hand_no_cards");
+        _lastPlayerTotal = total;
+        _lastDealerCard = dealerValue == 11 ? "A" : dealerValue.ToString();
+        _lastDealerValue = dealerValue;
+        _lastIsSoft = isSoft;
+        _lastIsPair = false;
+        _lastParseMode = parseMode;
+        _lastAdvice = ComposeAdvice(total, dealerValue, isSoft, false, null, allowSurrender, allowInsurance);
+
+        Log.Information($"[BlackjackAdvisor] [{chatType}] ({tag}) Total={total}{(isSoft ? " (soft)" : "")} vs Croupier={dealerValue} -> {_lastAdvice}");
     }
 
     private void ResolveOwnershipForAnonymousHand(string text, string handStr)
@@ -1546,6 +1544,21 @@ public sealed class Plugin : IDalamudPlugin
         return (w * 100.0, p * 100.0, l * 100.0);
     }
 
+    // Enveloppe mise en cache de EstimateOptimalOutcome (cf. commentaire sur
+    // _optimalOutcomeCacheKey) : ne recalcule l'arbre de decision que si (total, soft, carte
+    // croupier) a reellement change depuis le dernier appel, au lieu de le refaire a chaque frame.
+    private (double win, double push, double lose)? GetOptimalOutcomeCached(int playerTotal, bool playerIsSoft, int dealerUpcard)
+    {
+        var key = (playerTotal, playerIsSoft, dealerUpcard);
+        if (_optimalOutcomeCacheKey.HasValue && _optimalOutcomeCacheKey.Value.Equals(key))
+            return _optimalOutcomeCacheValue;
+
+        var result = EstimateOptimalOutcome(playerTotal, playerIsSoft, dealerUpcard);
+        _optimalOutcomeCacheKey = key;
+        _optimalOutcomeCacheValue = result;
+        return result;
+    }
+
     private static double TheoreticalBustRate(string category)
     {
         var upVal = category == "A" ? 11 : int.Parse(category);
@@ -1634,7 +1647,7 @@ public sealed class Plugin : IDalamudPlugin
             ImGui.TextDisabled(T("net_disclaimer"));
 
             var standOutcome = EstimateOutcome(_lastPlayerTotal, _lastDealerValue);
-            var optimalOutcome = EstimateOptimalOutcome(_lastPlayerTotal, _lastIsSoft, _lastDealerValue);
+            var optimalOutcome = GetOptimalOutcomeCached(_lastPlayerTotal, _lastIsSoft, _lastDealerValue);
             if (standOutcome.HasValue)
             {
                 var (win, push, lose) = standOutcome.Value;
