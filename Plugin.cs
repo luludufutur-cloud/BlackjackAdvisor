@@ -1009,7 +1009,7 @@ public sealed class Plugin : IDalamudPlugin
     // Hand"...) : ajoute le joueur a la file d'attente du round, met a jour le tour courant et,
     // si c'est le joueur local, reinitialise l'affichage en attente de sa prochaine main. Evite de
     // dupliquer ce bloc identique dans chacun des blocs de reconnaissance par format.
-    private void BeginNewPlayerTurn(string name, string chatType, string logPrefix)
+    private void BeginNewPlayerTurn(string name, XivChatType chatType, string logPrefix)
     {
         // Garde-fou defensif : _pendingRoundQueue n'est videe que lorsqu'une banniere de
         // resolution du croupier est detectee (cf. bloc A2). Pour un format de croupier futur qui
@@ -1045,7 +1045,7 @@ public sealed class Plugin : IDalamudPlugin
     // tour du joueur local, calcule et applique le conseil ; sinon logue simplement que la ligne a
     // ete ignoree (elle concerne un autre joueur). Evite de dupliquer ce bloc identique pour
     // chaque nouveau format de ce type.
-    private void ApplyMyTurnNumericAdvice(int total, bool isSoft, int dealerValue, string text, string parseMode, string chatType, string tag)
+    private void ApplyMyTurnNumericAdvice(int total, bool isSoft, int dealerValue, string text, string parseMode, XivChatType chatType, string tag)
     {
         if (!_isMyTurn)
         {
