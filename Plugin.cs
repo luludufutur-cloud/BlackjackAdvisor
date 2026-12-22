@@ -2060,7 +2060,9 @@ public sealed partial class Plugin : IDalamudPlugin
         }
 
         // Conseil (le plus important : en haut, grand, colore)
-        var advice = !string.IsNullOrEmpty(_lastAdvice) ? _lastAdvice : T("advice_waiting");
+        // Hors de ton tour, le dernier conseil (le tien, deja joue) ne doit pas rester affiche comme s'il valait pour le joueur en cours.
+        var showAdvice = _isMyTurn && !string.IsNullOrEmpty(_lastAdvice);
+        var advice = showAdvice ? _lastAdvice : T("advice_waiting");
         var note = T("insurance_note");
         string? insurance = null;
         if (advice.StartsWith(note, StringComparison.Ordinal))
@@ -2069,7 +2071,7 @@ public sealed partial class Plugin : IDalamudPlugin
             advice = advice.Substring(note.Length);
         }
 
-        var hasAdvice = !string.IsNullOrEmpty(_lastAdvice);
+        var hasAdvice = showAdvice;
         var advColor = hasAdvice ? AdviceColor(advice) : ColMuted;
         // Pas de child : le fond est dessine a la main pour que la hauteur suive le texte.
         var p0 = ImGui.GetCursorScreenPos();
