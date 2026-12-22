@@ -34,6 +34,97 @@ public sealed partial class Plugin
     private bool _charlieMode = false;
     private double _charlieMult = 2.5;
     private Addressee _uniAddressed = Addressee.Unknown;
+    // ----- Suivi des gains par calcul (independant du texte de resultat du croupier) -----
+    private int _uMyTotal, _uMyCards, _uDealerLines, _uDealerTotal;
+    private bool _uDoubled, _uSettled, _uSplit, _uDealerBust;
+    private static readonly Regex UTotalRx = new(@"Total:?\s*(?<v>\d{1,2})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UHandIsRx = new(@"hand\s+is\s+(?<v>\d{1,2})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UGotRx = new(@"Got\s+an?\s+(?<v>\d{1,2})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UDealerHandRx = new(@"Devil['\u2019]s\s+hand\s+is\s+(?<v>\d{1,2})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private void UniResetRound()
+    {
+        _uMyTotal = 0; _uMyCards = 0; _uDealerLines = 0; _uDealerTotal = 0;
+        _uDoubled = false; _uSettled = false; _uSplit = false; _uDealerBust = false;
+    }
+
+    private void UniTrackMyChat(string text)
+    {
+        if (!_devilMode || _uniTurnOwner != Addressee.Me) return;
+        if (text.Contains("double", StringComparison.OrdinalIgnoreCase)) _uDoubled = true;
+        if (text.Contains("split", StringComparison.OrdinalIgnoreCase)) _uSplit = true;
+    }
+
+    private void UniDevilTrack(string text)
+    {
+        if (!_devilMode || _uSettled) return;
+
+        if (IsLocalPlayerSubstring(text))
+        {
+            var total = -1;
+            var tm = UTotalRx.Match(text);
+            if (tm.Success)
+            {
+                total = int.Parse(tm.Groups["v"].Value);
+                var n = UniCards(text).Count;
+                if (n > 0) _uMyCards = n;
+            }
+            else
+            {
+                var hm = UHandIsRx.Match(text);
+                var gm = UGotRx.Match(text);
+                if (hm.Success) { total = int.Parse(hm.Groups["v"].Value); if (_uMyCards == 0) _uMyCards = 2; }
+                else if (gm.Success) { total = int.Parse(gm.Groups["v"].Value); if (_uMyCards == 0) _uMyCards = 2; }
+            }
+            if (total >= 0) _uMyTotal = total;
+            if (text.Contains("bust", StringComparison.OrdinalIgnoreCase) || total > 21)
+            {
+                if (_uMyTotal > 0) UniSettle(forceBust: true);
+                return;
+            }
+        }
+
+        var dm = UDealerHandRx.Match(text);
+        if (dm.Success)
+        {
+            _uDealerLines++;
+            _uDealerTotal = int.Parse(dm.Groups["v"].Value);
+            if (_uDealerTotal > 21) _uDealerBust = true;
+        }
+        if (text.Contains("Devil", StringComparison.OrdinalIgnoreCase) && text.Contains("bust", StringComparison.OrdinalIgnoreCase))
+            _uDealerBust = true;
+
+        if (_uMyTotal > 0 && (_uDealerBust || (_uDealerLines >= 2 && _uDealerTotal >= 17)))
+            UniSettle(forceBust: false);
+    }
+
+    private void UniSettle(bool forceBust)
+    {
+        if (_uSettled) return;
+        _uSettled = true;
+        if (_uSplit) { Log.Warning("[BlackjackAdvisor] (gil) Split detecte : gain de cette manche non calcule."); return; }
+        var bet = _lastKnownBetGil;
+        if (bet <= 0) { Log.Warning("[BlackjackAdvisor] (gil) Mise inconnue, manche non comptee."); return; }
+
+        string outcome; long profit = 0; var lossMult = _uDoubled ? 2 : 1;
+        var charlie = _uMyCards >= 5 && _uMyTotal <= 21;
+        var natural = _uMyCards == 2 && _uMyTotal == 21;
+        var dealerNatural = _uDealerLines == 2 && _uDealerTotal == 21;
+
+        if (forceBust || _uMyTotal > 21) outcome = "bust";
+        else if (charlie) { outcome = dealerNatural ? "push" : "win"; profit = (long)(bet * _charlieMult); }
+        else if (natural) { outcome = dealerNatural ? "push" : "blackjack"; profit = (long)(bet * 2.5); }
+        else if (_uDealerBust || _uDealerTotal < _uMyTotal) { outcome = "win"; profit = bet * lossMult; }
+        else if (_uDealerTotal == _uMyTotal) outcome = "push";
+        else outcome = "loss";
+
+        var saved = _lastKnownBetGil;
+        _lastKnownBetGil = bet * lossMult;
+        try { HandleMyRoundResult(outcome, outcome is "win" or "blackjack" ? profit.ToString() : null); }
+        finally { _lastKnownBetGil = saved; }
+        Log.Information($"[BlackjackAdvisor] (gil) Manche calculee : {outcome}, moi={_uMyTotal} ({_uMyCards} cartes), croupier={_uDealerTotal}{(_uDealerBust ? " bust" : "")}, mise={bet}{(_uDoubled ? " x2" : "")}, gain={profit}");
+    }
+
     private Addressee _uniTurnOwner = Addressee.Unknown;
     private DateTime _uniTurnAt = DateTime.MinValue;
     private static readonly Regex UniTurnRegex = new(@"(?<name>[^=\[\]<>]+?)['\u2019]s\s+turn\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -100,7 +191,7 @@ public sealed partial class Plugin
     {
         if (sender.Length == 0) return;
         var me = PlayerState.IsLoaded ? PlayerState.CharacterName : null;
-        if (!string.IsNullOrEmpty(me) && sender.Contains(me, StringComparison.OrdinalIgnoreCase)) return;
+        if (!string.IsNullOrEmpty(me) && sender.Contains(me, StringComparison.OrdinalIgnoreCase)) { UniTrackMyChat(raw); return; }
 
         var text = StripDecorations(raw);
         var pts = 0;
@@ -124,6 +215,8 @@ public sealed partial class Plugin
 
         if (sender != _dealerSender) return;
 
+        UniDevilTrack(text);
+
         // Regles annoncees (ex: "5-Card Charlie ... pay 2.5x").
         if (UniCharlieRegex.IsMatch(text))
         {
@@ -134,7 +227,7 @@ public sealed partial class Plugin
         }
 
         if (UniBetsRegex.IsMatch(text) || text.Contains("Game Begins", StringComparison.OrdinalIgnoreCase))
-        { _uniTurnOwner = Addressee.Unknown; _uniPlayerCtx = null; _uniDealerCtx = null; }
+        { _uniTurnOwner = Addressee.Unknown; _uniPlayerCtx = null; _uniDealerCtx = null; UniResetRound(); }
         var tm = UniTurnRegex.Match(text);
         if (tm.Success && !IsPromptLine(text))
         {
