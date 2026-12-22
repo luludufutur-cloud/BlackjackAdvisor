@@ -16,7 +16,7 @@ using V4 = System.Numerics.Vector4;
 
 namespace BlackjackAdvisor;
 
-public sealed class Plugin : IDalamudPlugin
+public sealed partial class Plugin : IDalamudPlugin
 {
     public string Name => "Blackjack Advisor";
 
@@ -114,7 +114,7 @@ public sealed class Plugin : IDalamudPlugin
     // Cle utilisee dans Configuration.DealerStatsByName quand le nom du croupier n'a pas
     // encore pu etre determine (avant la premiere banniere de resolution vue).
     private const string UnknownDealerKey = "?";
-    private string CurrentDealerKey => string.IsNullOrWhiteSpace(_dealerPersonaName) ? UnknownDealerKey : _dealerPersonaName;
+    private string CurrentDealerKey => !string.IsNullOrWhiteSpace(_dealerPersonaName) ? _dealerPersonaName : (!string.IsNullOrWhiteSpace(_dealerSender) ? _dealerSender : UnknownDealerKey);
 
     // Normalise le nom du croupier pour que le meme croupier physique retombe toujours sur la
     // meme cle dans Configuration.DealerStatsByName, meme si le chat FFXIV decore parfois son nom
@@ -303,15 +303,6 @@ public sealed class Plugin : IDalamudPlugin
         "hit", "stand", "double", "split", "won", "lost", "bust", "push", "charlie", "insurance", "surrender",
         "rules", "soft", "win", "loss", "draw", "====", "\u2020", "\u2500",
     };
-
-    private void RecordTranscript(string text)
-    {
-        if (text.Length > 400) return;
-        if (!TranscriptKeywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase))) return;
-        _transcript.Add($"[{DateTime.Now:HH:mm:ss}] {text}");
-        if (_transcript.Count > MaxTranscriptLines)
-            _transcript.RemoveRange(0, _transcript.Count - MaxTranscriptLines);
-    }
 
     private static readonly Regex NamedHandRegex = new(
         @"(?<word>[A-Za-zÀ-ÿ]+)['\u2019]s\s+Hand\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -592,7 +583,7 @@ public sealed class Plugin : IDalamudPlugin
         ["hand_no_cards"] = ("(cartes non detaillees)", "(cards not detailed)"),
         ["unknown_name"] = ("(nom inconnu)", "(unknown name)"),
         ["other_player"] = ("(autre joueur)", "(other player)"),
-        ["charlie_hit"] = ("Tire. (5 cartes sans bust = victoire x2,5)", "Hit. (5 cards without busting = win x2.5)"),
+        ["charlie_hit"] = ("Tire. (5 cartes sans bust = victoire x{0})", "Hit. (5 cards without busting = win x{0})"),
         ["insurance_note"] = ("N'accepte pas l'assurance (mauvais pari, avantage maison ~7%). ", "Don't take insurance (bad bet, ~7% house edge). "),
     };
 
@@ -606,10 +597,9 @@ public sealed class Plugin : IDalamudPlugin
 
     // Depuis Dalamud v15, l'evenement ChatMessage passe un seul objet IHandleableChatMessage
     // (au lieu des 5 parametres separes des versions precedentes).
-    private void OnChatMessage(IHandleableChatMessage chatMessage)
+    private void HandleChatLegacy(IHandleableChatMessage chatMessage)
     {
         var rawText = DecodePnxDigitIcons(chatMessage.Message.TextValue);
-        RecordTranscript(rawText);
         var text = StripDecorations(rawText);
         var chatType = chatMessage.LogKind;
 
@@ -1496,10 +1486,10 @@ public sealed class Plugin : IDalamudPlugin
 
         // Regle "5-Card Charlie" du croupier The Devil : 5 cartes sans bust = victoire x2.5. A partir de
         // 3 cartes, le calcul exact (tirer ou rester) en tient compte.
-        if (_devilMode && ranks.Count >= 3 && total <= 21 && finalDealerValue > 0)
+        if ((_devilMode || _charlieMode) && ranks.Count >= 3 && total <= 21 && finalDealerValue > 0)
         {
-            var (hit, evHit, evStand) = CharlieDecision(ranks, finalDealerValue);
-            _lastAdvice = hit ? T("charlie_hit") : TranslateAdvice(AdviceKind.Stand, null);
+            var (hit, evHit, evStand) = CharlieDecision(ranks, finalDealerValue, _charlieMult);
+            _lastAdvice = hit ? T("charlie_hit", _charlieMult.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)) : TranslateAdvice(AdviceKind.Stand, null);
             Log.Information($"[BlackjackAdvisor] (Charlie) {ranks.Count} cartes : EV tirer={evHit:F2} / rester={evStand:F2} -> {(hit ? "tirer" : "rester")}");
         }
 
@@ -1662,7 +1652,7 @@ public sealed class Plugin : IDalamudPlugin
 
     // Decision exacte tirer/rester avec la regle "5 cartes sans bust = victoire x2.5" (paquet infini,
     // jets /random 1-13, le croupier reste sur 17). Ne modelise pas un blackjack naturel du croupier.
-    private static (bool hit, double evHit, double evStand) CharlieDecision(List<string> ranks, int dealerUp)
+    private static (bool hit, double evHit, double evStand) CharlieDecision(List<string> ranks, int dealerUp, double charlieMult)
     {
         var hard = 0;
         var ace = false;
@@ -1701,7 +1691,7 @@ public sealed class Plugin : IDalamudPlugin
         double Best(int h, bool a, int n)
         {
             if (h > 21) return -1.0;
-            if (n >= 5) return 2.5;
+            if (n >= 5) return charlieMult;
             if (memo.TryGetValue((h, a, n), out var cached)) return cached;
             var r = Math.Max(Stand(h, a), Hit(h, a, n));
             memo[(h, a, n)] = r;
@@ -2033,7 +2023,7 @@ public sealed class Plugin : IDalamudPlugin
     private void DrawHeader()
     {
         var noGame = _lastActivityUtc == DateTime.MinValue || (DateTime.UtcNow - _lastActivityUtc) > InactivityThreshold;
-        ImGui.TextColored(noGame ? ColMuted : ColGood, noGame ? "●  " + L("Aucune partie", "No game") : "●  " + L("Partie detectee", "Game detected"));
+        ImGui.TextColored(noGame ? ColMuted : ColGood, noGame ? "●  " + L("Aucune partie", "No game") : "●  " + L("Partie detectee", "Game detected") + (_dealerSender.Length > 0 ? " - " + _dealerSender : ""));
         if (noGame && ImGui.IsItemHovered()) ImGui.SetTooltip(T("no_game") + "\n" + T("no_game_detail"));
 
         var label = T("lang_button");
