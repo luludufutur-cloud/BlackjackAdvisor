@@ -45,7 +45,7 @@ public sealed partial class Plugin
     private void UniResetRound()
     {
         _uMyTotal = 0; _uMyCards = 0; _uDealerLines = 0; _uDealerTotal = 0;
-        _uDoubled = false; _uSettled = false; _uSplit = false; _uDealerBust = false; _uNatural = false; _uCharlie = false; _uDealerBJ = false; _uMe = false;
+        _uDoubled = false; _uSettled = false; _uSplit = false; _uDealerBust = false; _uNatural = false; _uCharlie = false; _uDealerBJ = false; _uMe = false; _uHandsSeen.Clear(); _uHandDouble.Clear();
     }
 
     private void UniTrackMyChat(string text)
@@ -56,6 +56,9 @@ public sealed partial class Plugin
     }
 
     private bool _uNatural, _uCharlie, _uDealerBJ, _uMe;
+    private readonly HashSet<int> _uHandsSeen = new();
+    private readonly HashSet<int> _uHandDouble = new();
+    private static readonly Regex UHandIdxRx = new(@"\((?<n>\d+)(?:st|nd|rd|th)\s+hand\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex UWinRx = new(@"Win:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ULoseRx = new(@"Lose:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex UPushRx = new(@"Push:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -90,11 +93,19 @@ public sealed partial class Plugin
         if (IsLocalPlayerSubstring(text))
         {
             _uMe = true;
-            if (text.Contains("Double Down", StringComparison.OrdinalIgnoreCase)) _uDoubled = true;
-            if (Regex.IsMatch(text, @"\bsplit", RegexOptions.IgnoreCase) && text.Contains("decides", StringComparison.OrdinalIgnoreCase)) _uSplit = true;
+            var hm = UHandIdxRx.Match(text);
+            if (text.Contains("splits their hand", StringComparison.OrdinalIgnoreCase)) _uSplit = true;
+            if (hm.Success)
+            {
+                _uSplit = true;
+                var idx = int.Parse(hm.Groups["n"].Value);
+                _uHandsSeen.Add(idx);
+                if (text.Contains("Double Down", StringComparison.OrdinalIgnoreCase)) _uHandDouble.Add(idx);
+            }
+            else if (text.Contains("Double Down", StringComparison.OrdinalIgnoreCase)) _uDoubled = true;
             if (text.Contains("Blackjack", StringComparison.OrdinalIgnoreCase) && Regex.IsMatch(text, @"\bgot an?\s+Blackjack", RegexOptions.IgnoreCase)) _uNatural = true;
             if (Regex.IsMatch(text, @"5[- ]?Card\s+Charlie", RegexOptions.IgnoreCase) && text.Contains("win", StringComparison.OrdinalIgnoreCase)) _uCharlie = true;
-            if (text.Contains("busted with", StringComparison.OrdinalIgnoreCase)) { UniSettle("bust"); return; }
+            if (text.Contains("busted with", StringComparison.OrdinalIgnoreCase) && !_uSplit) { UniSettle("bust"); return; }
         }
 
         if (Regex.IsMatch(text, @"Devil\s+has\s+Blackjack", RegexOptions.IgnoreCase) && _uMe)
@@ -104,18 +115,65 @@ public sealed partial class Plugin
             return;
         }
 
+        if (_uSplit && _uMe && text.Contains("Sinners have busted", StringComparison.OrdinalIgnoreCase))
+        {
+            _uSettled = true;
+            foreach (var i in _uHandsSeen.DefaultIfEmpty(1).ToList()) UniApplyHand("loss", i);
+            return;
+        }
+
         var w = UWinRx.Match(text); var l = ULoseRx.Match(text); var pu = UPushRx.Match(text);
         if (!w.Success && !l.Success && !pu.Success) return;
+        if (_uSplit)
+        {
+            var any = false;
+            foreach (var (rx, res) in new[] { (w, "win"), (l, "loss"), (pu, "push") })
+            {
+                if (!rx.Success) continue;
+                foreach (var idx in MyHandsIn(rx.Groups["l"].Value)) { UniApplyHand(res, idx); any = true; }
+            }
+            if (any) _uSettled = true;
+            return;
+        }
         if (w.Success && InNameList(w.Groups["l"].Value)) UniSettle("win");
         else if (l.Success && InNameList(l.Groups["l"].Value)) UniSettle("loss");
         else if (pu.Success && InNameList(pu.Groups["l"].Value)) UniSettle("push");
+    }
+
+    // Entrees de liste "Arka (1st hand), Arka (2nd hand), Fynn" -> numeros de mes mains (0 si pas de numero).
+    private List<int> MyHandsIn(string list)
+    {
+        var res = new List<int>();
+        var me = PlayerState.IsLoaded ? PlayerState.CharacterName : null;
+        if (string.IsNullOrEmpty(me)) return res;
+        var first = me.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+        foreach (var raw in list.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var e = raw.Trim();
+            var m = UHandIdxRx.Match(e);
+            var name = UHandIdxRx.Replace(e, "").Trim();
+            if (name.Equals(first, StringComparison.OrdinalIgnoreCase) || name.Equals(me, StringComparison.OrdinalIgnoreCase))
+                res.Add(m.Success ? int.Parse(m.Groups["n"].Value) : 1);
+        }
+        return res;
+    }
+
+    private void UniApplyHand(string result, int idx)
+    {
+        var bet = _lastKnownBetGil;
+        if (bet <= 0) { Log.Warning("[BlackjackAdvisor] (gil) Mise inconnue, main non comptee."); return; }
+        var mult = _uHandDouble.Contains(idx) ? 2 : 1;
+        var saved = _lastKnownBetGil;
+        _lastKnownBetGil = bet * mult;
+        try { HandleMyRoundResult(result, result == "win" ? (bet * mult).ToString() : null); }
+        finally { _lastKnownBetGil = saved; }
+        Log.Information($"[BlackjackAdvisor] (gil) Split, main {idx} : {result}, mise={bet}{(mult == 2 ? " x2" : "")}");
     }
 
     private void UniSettle(string result)
     {
         if (_uSettled) return;
         _uSettled = true;
-        if (_uSplit) { Log.Warning("[BlackjackAdvisor] (gil) Split detecte : gain de cette manche non calcule."); return; }
         var bet = _lastKnownBetGil;
         if (bet <= 0) { Log.Warning("[BlackjackAdvisor] (gil) Mise inconnue, manche non comptee."); return; }
 
