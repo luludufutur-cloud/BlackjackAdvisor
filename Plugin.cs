@@ -256,6 +256,63 @@ public sealed class Plugin : IDalamudPlugin
         @"bank balance of\s*(?<amount>[\d,\.]+)\s*gil",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // ===== Croupier tiers "The Devil" (Dissendra Blackthorn, Zodiark) =====
+    // Format vu en jeu : bannieres decorees de dagues "†", joueurs appeles "Sinner <Nom>", cartes
+    // tirees par des jets "Random! (1-13)", recap "† Sinner <Nom>'s hand is 20. †" (sans cartes), et
+    // la ligne de decision du joueur : "Your <icone>is: ♦J♠Q - Total: 20. The Devil's Hand: ♠6 - 6.
+    // Would you like to hit, stand or double down?" (traitee par l'extraction generique par cartes).
+    // Regles annoncees par le croupier : reste sur 17 dur/mou, double autorise, 3 splits au total,
+    // pas d'abandon, 5-Card Charlie = victoire immediate payee x2.5.
+    private static readonly Regex DevilDealingRegex = new(
+        @"Dealing\s+the\s+(?<name>.+?)['\u2019]s\s+Cards",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DevilDrawsRegex = new(@"The Devil Draws", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DevilHandRegex = new(
+        @"^The Devil['\u2019]s hand is (?<val>\d{1,2})\.", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DevilPlayerRecapRegex = new(
+        @"^(?<name>.+?)['\u2019]s hand is (?<val>\d{1,2})\.", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DevilGotRegex = new(
+        @"^(?<name>.+?)\s+got an?\s+(?<val>\d{1,2})!", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SinnerWordRegex = new(@"\bSinners?\s+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex MultiSpaceRegex = new(@"\s{2,}", RegexOptions.Compiled);
+    private static readonly char[] DaggerChars = { '\u2020', '\u2021', '\u271D', '\u271E', '\u271F' };
+
+    private bool _devilMode = false;            // dernier format vu = "The Devil" (active la regle du 5-Card Charlie)
+    private bool _devilRoundOpen = false;       // "Collecting bets" vu : la prochaine main du croupier est sa carte visible
+    private bool _devilOutcomeRecorded = false;
+
+    // Retire les decorations propres a certains croupiers (dagues "†", mot "Sinner") pour que les
+    // regles generiques (bannieres, recaps) s'appliquent sans changement. Ne touche que les lignes
+    // contenant une dague, donc sans effet sur les autres croupiers.
+    private static string StripDecorations(string text)
+    {
+        if (text.IndexOfAny(DaggerChars) < 0)
+            return text;
+        foreach (var d in DaggerChars) text = text.Replace(d, ' ');
+        text = SinnerWordRegex.Replace(text, "");
+        return MultiSpaceRegex.Replace(text, " ").Trim();
+    }
+
+    // Journal des dernieres lignes liees au blackjack (toutes, reconnues ou non), exporte par
+    // "/bjdiag all" pour pouvoir analyser une partie entiere d'un nouveau croupier.
+    private readonly List<string> _transcript = new();
+    private const int MaxTranscriptLines = 400;
+    private static readonly string[] TranscriptKeywords =
+    {
+        "hand", "dealer", "devil", "blackjack", "gil", "bet", "random!", "total", "dealing", "turn", "cards",
+        "hit", "stand", "double", "split", "won", "lost", "bust", "push", "charlie", "insurance", "surrender",
+        "rules", "soft", "win", "loss", "draw", "====", "\u2020", "\u2500",
+    };
+
+    private void RecordTranscript(string text)
+    {
+        if (text.Length > 400) return;
+        if (!TranscriptKeywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase))) return;
+        _transcript.Add($"[{DateTime.Now:HH:mm:ss}] {text}");
+        if (_transcript.Count > MaxTranscriptLines)
+            _transcript.RemoveRange(0, _transcript.Count - MaxTranscriptLines);
+    }
+
     private static readonly Regex NamedHandRegex = new(
         @"(?<word>[A-Za-zÀ-ÿ]+)['\u2019]s\s+Hand\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -272,6 +329,7 @@ public sealed class Plugin : IDalamudPlugin
     // car elles ne contiennent rien a extraire.
     private static readonly string[] BlackjackFlavorNoiseMarkers =
     {
+        "stands on hard", "5-card charlie", "double downs are allowed", "total of", "no surrenders", "pact with the devil", "devil grant", "enough to beat", "gamble your soul",
         "phoenix blackjack", "dealer stands on", "natural blackjack", "dealer on [", "dealer on:",
         "dealer busted with", "having me as your dealer", "luck at first hand"
     };
@@ -298,7 +356,7 @@ public sealed class Plugin : IDalamudPlugin
         });
         CommandManager.AddHandler("/bjdiag", new CommandInfo(OnDiagCommand)
         {
-            HelpMessage = "Copie dans le presse-papier les dernieres lignes de chat non reconnues (pour signaler un bug). | Copies the last unrecognized chat lines to the clipboard (for bug reports)."
+            HelpMessage = "Copie les dernieres lignes de chat non reconnues (\"/bjdiag all\" = toute la partie) dans le presse-papier. | Copies the last unrecognized chat lines (\"/bjdiag all\" = the whole game) to the clipboard."
         });
     }
 
@@ -336,13 +394,17 @@ public sealed class Plugin : IDalamudPlugin
     // n'est pas accessible depuis ce contexte), puis previent dans le chat.
     private void OnDiagCommand(string command, string args)
     {
-        if (_unrecognizedLines.Count == 0)
+        var all = args.Trim().Equals("all", StringComparison.OrdinalIgnoreCase) || args.Trim().Equals("tout", StringComparison.OrdinalIgnoreCase);
+        var lines = all ? _transcript : _unrecognizedLines;
+        if (lines.Count == 0)
         {
-            ChatGui.Print("[BlackjackAdvisor] Aucune ligne non reconnue depuis le demarrage du plug-in.");
+            ChatGui.Print(all
+                ? "[BlackjackAdvisor] Aucune ligne de blackjack enregistree depuis le demarrage du plug-in."
+                : "[BlackjackAdvisor] Aucune ligne non reconnue depuis le demarrage du plug-in. (\"/bjdiag all\" = toutes les lignes de la partie.)");
             return;
         }
 
-        var dump = string.Join("\n", _unrecognizedLines);
+        var dump = string.Join("\n", lines);
         try
         {
             ImGui.SetClipboardText(dump);
@@ -356,14 +418,14 @@ public sealed class Plugin : IDalamudPlugin
         {
             var dir = PluginInterface.GetPluginConfigDirectory();
             Directory.CreateDirectory(dir);
-            var path = Path.Combine(dir, $"blackjack_diag_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
+            var path = Path.Combine(dir, $"blackjack_{(all ? "partie" : "diag")}_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
             File.WriteAllText(path, dump);
-            ChatGui.Print($"[BlackjackAdvisor] {_unrecognizedLines.Count} ligne(s) non reconnue(s) copiee(s) dans le presse-papier (et sauvegardees dans {path}).");
+            ChatGui.Print($"[BlackjackAdvisor] {lines.Count} ligne(s) copiee(s) dans le presse-papier (et sauvegardees dans {path}).");
         }
         catch (Exception ex)
         {
             Log.Error(ex, "[BlackjackAdvisor] Echec de l'ecriture du fichier de diagnostic.");
-            ChatGui.Print($"[BlackjackAdvisor] {_unrecognizedLines.Count} ligne(s) non reconnue(s) copiee(s) dans le presse-papier.");
+            ChatGui.Print($"[BlackjackAdvisor] {lines.Count} ligne(s) copiee(s) dans le presse-papier.");
         }
     }
 
@@ -530,6 +592,7 @@ public sealed class Plugin : IDalamudPlugin
         ["hand_no_cards"] = ("(cartes non detaillees)", "(cards not detailed)"),
         ["unknown_name"] = ("(nom inconnu)", "(unknown name)"),
         ["other_player"] = ("(autre joueur)", "(other player)"),
+        ["charlie_hit"] = ("Tire. (5 cartes sans bust = victoire x2,5)", "Hit. (5 cards without busting = win x2.5)"),
         ["insurance_note"] = ("N'accepte pas l'assurance (mauvais pari, avantage maison ~7%). ", "Don't take insurance (bad bet, ~7% house edge). "),
     };
 
@@ -545,7 +608,9 @@ public sealed class Plugin : IDalamudPlugin
     // (au lieu des 5 parametres separes des versions precedentes).
     private void OnChatMessage(IHandleableChatMessage chatMessage)
     {
-        var text = DecodePnxDigitIcons(chatMessage.Message.TextValue);
+        var rawText = DecodePnxDigitIcons(chatMessage.Message.TextValue);
+        RecordTranscript(rawText);
+        var text = StripDecorations(rawText);
         var chatType = chatMessage.LogKind;
 
         var looksLikeBlackjack = DiagnosticKeywords.Any(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
@@ -572,6 +637,69 @@ public sealed class Plugin : IDalamudPlugin
             _lastActivityUtc = DateTime.UtcNow;
             Log.Information($"[BlackjackAdvisor] [{chatType}] Solde bancaire connu : {_config.LastKnownBankBalance} gil");
             return;
+        }
+
+        // A-3b) Croupier "The Devil" (voir les regex DevilXxx) : reconnu des qu'il apparait dans la ligne.
+        if (text.Contains("The Devil", StringComparison.OrdinalIgnoreCase))
+        {
+            _devilMode = true;
+            _dealerPersonaName = "The Devil";
+        }
+        if (text.Contains("collecting bets", StringComparison.OrdinalIgnoreCase))
+        {
+            // Nouvelle manche : la prochaine main annoncee du croupier est sa carte visible.
+            _devilRoundOpen = true;
+            _devilOutcomeRecorded = false;
+            _lastRecordedDealerValue = null;
+        }
+
+        if (_devilMode)
+        {
+            var devilDealing = DevilDealingRegex.Match(text);
+            if (devilDealing.Success)
+            {
+                BeginNewPlayerTurn(devilDealing.Groups["name"].Value.Trim(), chatType, "(Devil) ");
+                return;
+            }
+
+            if (DevilDrawsRegex.IsMatch(text))
+            {
+                _lastActivityUtc = DateTime.UtcNow;
+                Log.Information($"[BlackjackAdvisor] [{chatType}] (Devil) Le croupier tire.");
+                return;
+            }
+
+            var devilHand = DevilHandRegex.Match(text);
+            if (devilHand.Success)
+            {
+                _lastActivityUtc = DateTime.UtcNow;
+                var dv = int.Parse(devilHand.Groups["val"].Value);
+                if (dv == 1) dv = 11;
+                _lastDealerValue = dv;
+                _lastDealerCard = dv == 11 ? "A" : dv.ToString();
+                if (_devilRoundOpen)
+                {
+                    _devilRoundOpen = false;
+                    RecordDealerForAntiCheat(dv);
+                }
+                else if (dv >= 17 && !_devilOutcomeRecorded)
+                {
+                    _devilOutcomeRecorded = true;
+                    RecordDealerRoundOutcome(dv > 21, _currentRoundDealerUpCategory);
+                }
+                Log.Information($"[BlackjackAdvisor] [{chatType}] (Devil) Main du croupier : {dv}");
+                return;
+            }
+
+            // Recaps "<Nom>'s hand is N." et "<Nom> Got a N!" d'un joueur : le total exact (dur/mou) et
+            // les cartes arrivent sur la ligne de decision du joueur, on ignore donc ces recaps pour ne
+            // jamais les prendre pour la main du joueur local.
+            if (DevilPlayerRecapRegex.IsMatch(text) || DevilGotRegex.IsMatch(text))
+            {
+                _lastActivityUtc = DateTime.UtcNow;
+                Log.Information($"[BlackjackAdvisor] [{chatType}] (Devil) Recap de main ignore (sans cartes) : \"{text}\"");
+                return;
+            }
         }
 
         // A-2) Resultat de manche : "<nom>: <total> - Win/Bust/Loss/Push/Blackjack (montant)".
@@ -1102,6 +1230,7 @@ public sealed class Plugin : IDalamudPlugin
         if (_pendingRoundQueue.Count >= maxPendingQueueSize)
             _pendingRoundQueue.RemoveRange(0, _pendingRoundQueue.Count - maxPendingQueueSize + 1);
 
+        _devilMode = logPrefix == "(Devil) ";
         _pendingRoundQueue.Add(name);
         var isMine = IsLocalPlayerSubstring(name);
         _isMyTurn = isMine;
@@ -1365,6 +1494,15 @@ public sealed class Plugin : IDalamudPlugin
         _lastParseMode = parseMode;
         _lastAdvice = ComposeAdvice(total, finalDealerValue, isSoft, isPair, pairRank, allowSurrender, allowInsurance);
 
+        // Regle "5-Card Charlie" du croupier The Devil : 5 cartes sans bust = victoire x2.5. A partir de
+        // 3 cartes, le calcul exact (tirer ou rester) en tient compte.
+        if (_devilMode && ranks.Count >= 3 && total <= 21 && finalDealerValue > 0)
+        {
+            var (hit, evHit, evStand) = CharlieDecision(ranks, finalDealerValue);
+            _lastAdvice = hit ? T("charlie_hit") : TranslateAdvice(AdviceKind.Stand, null);
+            Log.Information($"[BlackjackAdvisor] (Charlie) {ranks.Count} cartes : EV tirer={evHit:F2} / rester={evStand:F2} -> {(hit ? "tirer" : "rester")}");
+        }
+
         if (hasDealer)
             RecordDealerForAntiCheat(dealerValue);
 
@@ -1520,6 +1658,59 @@ public sealed class Plugin : IDalamudPlugin
             _lastSessionExportPath = "(echec de l'export, voir /xllog)";
             Log.Error(ex, "[BlackjackAdvisor] Echec de l'export du resume de session.");
         }
+    }
+
+    // Decision exacte tirer/rester avec la regle "5 cartes sans bust = victoire x2.5" (paquet infini,
+    // jets /random 1-13, le croupier reste sur 17). Ne modelise pas un blackjack naturel du croupier.
+    private static (bool hit, double evHit, double evStand) CharlieDecision(List<string> ranks, int dealerUp)
+    {
+        var hard = 0;
+        var ace = false;
+        foreach (var r in ranks)
+        {
+            if (r == "A") { hard += 1; ace = true; }
+            else if (r is "J" or "Q" or "K" or "10") hard += 10;
+            else hard += int.Parse(r);
+        }
+
+        var dist = DealerOutcomeDistribution(dealerUp == 11 ? 1 : dealerUp, dealerUp == 11);
+        var memo = new Dictionary<(int, bool, int), double>();
+
+        double Stand(int h, bool a)
+        {
+            var eff = (a && h + 10 <= 21) ? h + 10 : h;
+            double w = 0, l = 0;
+            foreach (var kv in dist)
+            {
+                if (kv.Key == "bust") { w += kv.Value; continue; }
+                var dt = int.Parse(kv.Key);
+                if (dt < eff) w += kv.Value;
+                else if (dt > eff) l += kv.Value;
+            }
+            return w - l;
+        }
+
+        double Hit(int h, bool a, int n)
+        {
+            double ev = 0;
+            foreach (var (value, prob) in CardDraws)
+                ev += prob * Best(h + value, a || value == 1, n + 1);
+            return ev;
+        }
+
+        double Best(int h, bool a, int n)
+        {
+            if (h > 21) return -1.0;
+            if (n >= 5) return 2.5;
+            if (memo.TryGetValue((h, a, n), out var cached)) return cached;
+            var r = Math.Max(Stand(h, a), Hit(h, a, n));
+            memo[(h, a, n)] = r;
+            return r;
+        }
+
+        var evStand = Stand(hard, ace);
+        var evHit = Hit(hard, ace, ranks.Count);
+        return (evHit > evStand, evHit, evStand);
     }
 
     private static List<string> GetRanks(string handStr)
