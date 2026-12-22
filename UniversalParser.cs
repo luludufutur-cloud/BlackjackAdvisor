@@ -45,7 +45,7 @@ public sealed partial class Plugin
     private void UniResetRound()
     {
         _uMyTotal = 0; _uMyCards = 0; _uDealerLines = 0; _uDealerTotal = 0;
-        _uDoubled = false; _uSettled = false; _uSplit = false; _uDealerBust = false; _uNatural = false; _uCharlie = false; _uDealerBJ = false;
+        _uDoubled = false; _uSettled = false; _uSplit = false; _uDealerBust = false; _uNatural = false; _uCharlie = false; _uDealerBJ = false; _uMe = false;
     }
 
     private void UniTrackMyChat(string text)
@@ -55,7 +55,7 @@ public sealed partial class Plugin
         if (text.Contains("split", StringComparison.OrdinalIgnoreCase)) _uSplit = true;
     }
 
-    private bool _uNatural, _uCharlie, _uDealerBJ;
+    private bool _uNatural, _uCharlie, _uDealerBJ, _uMe;
     private static readonly Regex UWinRx = new(@"Win:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ULoseRx = new(@"Lose:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex UPushRx = new(@"Push:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -89,6 +89,7 @@ public sealed partial class Plugin
 
         if (IsLocalPlayerSubstring(text))
         {
+            _uMe = true;
             if (text.Contains("Double Down", StringComparison.OrdinalIgnoreCase)) _uDoubled = true;
             if (Regex.IsMatch(text, @"\bsplit", RegexOptions.IgnoreCase) && text.Contains("decides", StringComparison.OrdinalIgnoreCase)) _uSplit = true;
             if (text.Contains("Blackjack", StringComparison.OrdinalIgnoreCase) && Regex.IsMatch(text, @"\bgot an?\s+Blackjack", RegexOptions.IgnoreCase)) _uNatural = true;
@@ -96,7 +97,7 @@ public sealed partial class Plugin
             if (text.Contains("busted with", StringComparison.OrdinalIgnoreCase)) { UniSettle("bust"); return; }
         }
 
-        if (Regex.IsMatch(text, @"Devil\s+has\s+Blackjack", RegexOptions.IgnoreCase))
+        if (Regex.IsMatch(text, @"Devil\s+has\s+Blackjack", RegexOptions.IgnoreCase) && _uMe)
         {
             _uDealerBJ = true;
             UniSettle(_uNatural ? "push" : "loss");
