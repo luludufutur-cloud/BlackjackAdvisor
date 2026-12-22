@@ -45,7 +45,7 @@ public sealed partial class Plugin
     private void UniResetRound()
     {
         _uMyTotal = 0; _uMyCards = 0; _uDealerLines = 0; _uDealerTotal = 0;
-        _uDoubled = false; _uSettled = false; _uSplit = false; _uDealerBust = false;
+        _uDoubled = false; _uSettled = false; _uSplit = false; _uDealerBust = false; _uNatural = false; _uCharlie = false; _uDealerBJ = false;
     }
 
     private void UniTrackMyChat(string text)
@@ -55,50 +55,62 @@ public sealed partial class Plugin
         if (text.Contains("split", StringComparison.OrdinalIgnoreCase)) _uSplit = true;
     }
 
+    private bool _uNatural, _uCharlie, _uDealerBJ;
+    private static readonly Regex UWinRx = new(@"Win:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ULoseRx = new(@"Lose:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UPushRx = new(@"Push:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UDealerEndRx = new(@"Devil\s+(?:has\s+)?(?<k>finished|busted)\s+with.*?Total:?\s*(?<v>\d{1,2})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private bool InNameList(string list)
+    {
+        var me = PlayerState.IsLoaded ? PlayerState.CharacterName : null;
+        if (string.IsNullOrEmpty(me)) return false;
+        var first = me.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+        return list.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                   .Any(n => n.Trim().Equals(first, StringComparison.OrdinalIgnoreCase) || n.Trim().Equals(me, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // Les resultats sont lus sur les lignes du croupier : "Win: A, B - Lose: C" / "Push: ..." (prenoms),
+    // "The Devil has Blackjack!" (pas de ligne de resultat), et mon bust ("<moi> busted with ...").
     private void UniDevilTrack(string text)
     {
-        if (!_devilMode || _uSettled) return;
+        if (!_devilMode) return;
+
+        // Fin de manche cote croupier -> statistiques anti-triche (bust ou non)
+        var de = UDealerEndRx.Match(text);
+        if (de.Success && !_devilOutcomeRecorded)
+        {
+            _devilOutcomeRecorded = true;
+            var busted = de.Groups["k"].Value.Equals("busted", StringComparison.OrdinalIgnoreCase);
+            RecordDealerRoundOutcome(busted, _currentRoundDealerUpCategory);
+        }
+
+        if (_uSettled) return;
 
         if (IsLocalPlayerSubstring(text))
         {
-            var total = -1;
-            var tm = UTotalRx.Match(text);
-            if (tm.Success)
-            {
-                total = int.Parse(tm.Groups["v"].Value);
-                var n = UniCards(text).Count;
-                if (n > 0) _uMyCards = n;
-            }
-            else
-            {
-                var hm = UHandIsRx.Match(text);
-                var gm = UGotRx.Match(text);
-                if (hm.Success) { total = int.Parse(hm.Groups["v"].Value); if (_uMyCards == 0) _uMyCards = 2; }
-                else if (gm.Success) { total = int.Parse(gm.Groups["v"].Value); if (_uMyCards == 0) _uMyCards = 2; }
-            }
-            if (total >= 0) _uMyTotal = total;
-            if (text.Contains("bust", StringComparison.OrdinalIgnoreCase) || total > 21)
-            {
-                if (_uMyTotal > 0) UniSettle(forceBust: true);
-                return;
-            }
+            if (text.Contains("Double Down", StringComparison.OrdinalIgnoreCase)) _uDoubled = true;
+            if (Regex.IsMatch(text, @"\bsplit", RegexOptions.IgnoreCase) && text.Contains("decides", StringComparison.OrdinalIgnoreCase)) _uSplit = true;
+            if (text.Contains("Blackjack", StringComparison.OrdinalIgnoreCase) && Regex.IsMatch(text, @"\bgot an?\s+Blackjack", RegexOptions.IgnoreCase)) _uNatural = true;
+            if (Regex.IsMatch(text, @"5[- ]?Card\s+Charlie", RegexOptions.IgnoreCase) && text.Contains("win", StringComparison.OrdinalIgnoreCase)) _uCharlie = true;
+            if (text.Contains("busted with", StringComparison.OrdinalIgnoreCase)) { UniSettle("bust"); return; }
         }
 
-        var dm = UDealerHandRx.Match(text);
-        if (dm.Success)
+        if (Regex.IsMatch(text, @"Devil\s+has\s+Blackjack", RegexOptions.IgnoreCase))
         {
-            _uDealerLines++;
-            _uDealerTotal = int.Parse(dm.Groups["v"].Value);
-            if (_uDealerTotal > 21) _uDealerBust = true;
+            _uDealerBJ = true;
+            UniSettle(_uNatural ? "push" : "loss");
+            return;
         }
-        if (text.Contains("Devil", StringComparison.OrdinalIgnoreCase) && text.Contains("bust", StringComparison.OrdinalIgnoreCase))
-            _uDealerBust = true;
 
-        if (_uMyTotal > 0 && (_uDealerBust || (_uDealerLines >= 2 && _uDealerTotal >= 17)))
-            UniSettle(forceBust: false);
+        var w = UWinRx.Match(text); var l = ULoseRx.Match(text); var pu = UPushRx.Match(text);
+        if (!w.Success && !l.Success && !pu.Success) return;
+        if (w.Success && InNameList(w.Groups["l"].Value)) UniSettle("win");
+        else if (l.Success && InNameList(l.Groups["l"].Value)) UniSettle("loss");
+        else if (pu.Success && InNameList(pu.Groups["l"].Value)) UniSettle("push");
     }
 
-    private void UniSettle(bool forceBust)
+    private void UniSettle(string result)
     {
         if (_uSettled) return;
         _uSettled = true;
@@ -106,23 +118,20 @@ public sealed partial class Plugin
         var bet = _lastKnownBetGil;
         if (bet <= 0) { Log.Warning("[BlackjackAdvisor] (gil) Mise inconnue, manche non comptee."); return; }
 
-        string outcome; long profit = 0; var lossMult = _uDoubled ? 2 : 1;
-        var charlie = _uMyCards >= 5 && _uMyTotal <= 21;
-        var natural = _uMyCards == 2 && _uMyTotal == 21;
-        var dealerNatural = _uDealerLines == 2 && _uDealerTotal == 21;
-
-        if (forceBust || _uMyTotal > 21) outcome = "bust";
-        else if (charlie) { outcome = dealerNatural ? "push" : "win"; profit = (long)(bet * _charlieMult); }
-        else if (natural) { outcome = dealerNatural ? "push" : "blackjack"; profit = (long)(bet * 2.5); }
-        else if (_uDealerBust || _uDealerTotal < _uMyTotal) { outcome = "win"; profit = bet * lossMult; }
-        else if (_uDealerTotal == _uMyTotal) outcome = "push";
-        else outcome = "loss";
-
+        var mult = _uDoubled ? 2 : 1;
+        long profit = 0;
+        string outcome = result;
+        if (result == "win")
+        {
+            // 5-Card Charlie / Blackjack naturel : "paie 2,5x" = 2,5x la mise rendue, soit +1,5x de gain (hypothese).
+            if (_uCharlie || _uNatural) { profit = (long)(bet * (_charlieMult - 1.0)); outcome = _uNatural && !_uCharlie ? "blackjack" : "win"; }
+            else profit = bet * mult;
+        }
         var saved = _lastKnownBetGil;
-        _lastKnownBetGil = bet * lossMult;
+        _lastKnownBetGil = bet * mult;
         try { HandleMyRoundResult(outcome, outcome is "win" or "blackjack" ? profit.ToString() : null); }
         finally { _lastKnownBetGil = saved; }
-        Log.Information($"[BlackjackAdvisor] (gil) Manche calculee : {outcome}, moi={_uMyTotal} ({_uMyCards} cartes), croupier={_uDealerTotal}{(_uDealerBust ? " bust" : "")}, mise={bet}{(_uDoubled ? " x2" : "")}, gain={profit}");
+        Log.Information($"[BlackjackAdvisor] (gil) Manche : {result}, mise={bet}{(_uDoubled ? " x2" : "")}{(_uCharlie ? " charlie" : "")}{(_uNatural ? " blackjack" : "")}{(_uDealerBJ ? " (croupier blackjack)" : "")}, gain={(result == "win" ? profit : result == "push" ? 0 : -bet * mult)}");
     }
 
     private Addressee _uniTurnOwner = Addressee.Unknown;

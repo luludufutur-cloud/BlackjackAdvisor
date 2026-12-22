@@ -1691,7 +1691,12 @@ public sealed partial class Plugin : IDalamudPlugin
         double Best(int h, bool a, int n)
         {
             if (h > 21) return -1.0;
-            if (n >= 5) return charlieMult;
+            if (n >= 5)
+            {
+                // Le blackjack du croupier bat le Charlie (vu en jeu). "paie 2,5x" = +1,5x de gain (hypothese).
+                var pBj = dealerUp == 11 ? 4.0 / 13 : dealerUp == 10 ? 1.0 / 13 : 0.0;
+                return (1 - pBj) * (charlieMult - 1.0) - pBj;
+            }
             if (memo.TryGetValue((h, a, n), out var cached)) return cached;
             var r = Math.Max(Stand(h, a), Hit(h, a, n));
             memo[(h, a, n)] = r;
