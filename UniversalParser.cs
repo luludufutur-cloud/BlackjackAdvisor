@@ -34,6 +34,10 @@ public sealed partial class Plugin
     private bool _charlieMode = false;
     private double _charlieMult = 2.5;
     private Addressee _uniAddressed = Addressee.Unknown;
+    private Addressee _uniTurnOwner = Addressee.Unknown;
+    private DateTime _uniTurnAt = DateTime.MinValue;
+    private static readonly Regex UniTurnRegex = new(@"(?<name>[^=\[\]<>]+?)['\u2019]s\s+turn\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UniPossHandRegex = new(@"['\u2019]s\s+hand\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private (int total, bool soft, string hand, int cards, DateTime at)? _uniPlayerCtx;
     private (int value, string card, DateTime at)? _uniDealerCtx;
     private static readonly TimeSpan UniCtxLifetime = TimeSpan.FromSeconds(120);
@@ -129,6 +133,16 @@ public sealed partial class Plugin
                 _charlieMult = mult;
         }
 
+        if (UniBetsRegex.IsMatch(text) || text.Contains("Game Begins", StringComparison.OrdinalIgnoreCase))
+        { _uniTurnOwner = Addressee.Unknown; _uniPlayerCtx = null; _uniDealerCtx = null; }
+        var tm = UniTurnRegex.Match(text);
+        if (tm.Success && !IsPromptLine(text))
+        {
+            var nm = tm.Groups["name"].Value.Replace("=", " ").Trim();
+            _uniTurnOwner = IsLocalPlayerSubstring(nm) ? Addressee.Me : Addressee.Other;
+            _uniTurnAt = DateTime.UtcNow;
+        }
+
         // A qui s'adresse le croupier en ce moment ?
         var who = ClassifyAddressee(text);
         if (who != Addressee.Unknown) _uniAddressed = who;
@@ -153,8 +167,10 @@ public sealed partial class Plugin
         var text = StripDecorations(raw);
         if (!IsPromptLine(text)) return;
 
-        var who = ClassifyAddressee(text);
-        if (who == Addressee.Unknown) who = _uniAddressed;
+        // Le croupier envoie "Your Hand..." a TOUS les joueurs : seul le bandeau "<nom>'s Turn" dit a qui c'est.
+        var who = (_uniTurnOwner != Addressee.Unknown && DateTime.UtcNow - _uniTurnAt < UniCtxLifetime)
+            ? _uniTurnOwner
+            : ClassifyAddressee(text);
         if (who != Addressee.Me) return;
 
         var hp = ParseHandPart(text, playerSide: true);
@@ -229,6 +245,14 @@ public sealed partial class Plugin
         var idx = FindDealerSplitIndex(text);
         var vs = UniVsRegex.Match(text);
         if (vs.Success && (idx < 0 || vs.Index < idx)) idx = vs.Index;
+        // "<Croupier>'s Hand: ..." (apres ta propre main, jamais en tete de ligne)
+        var ph = UniPossHandRegex.Match(text);
+        if (ph.Success && ph.Index > 8)
+        {
+            var start = ph.Index;
+            while (start > 0 && (char.IsLetter(text[start - 1]) || text[start - 1] == ' ')) start--;
+            if (idx < 0 || start < idx) idx = start;
+        }
         return idx;
     }
 
