@@ -10,6 +10,9 @@ using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
+using V2 = System.Numerics.Vector2;
+using V4 = System.Numerics.Vector4;
 
 namespace BlackjackAdvisor;
 
@@ -1692,16 +1695,113 @@ public sealed class Plugin : IDalamudPlugin
         return dist.GetValueOrDefault("bust", 0) * 100.0;
     }
 
+    // ===== Overlay (refonte v2.0) =====
+    // Principe : le conseil est EN HAUT, grand et colore ; le reste (stats, anti-triche, reglages)
+    // est replie en dessous. Les actions destructives sont separees et demandent confirmation.
+    private static readonly V4 ColGood = new(0.40f, 0.90f, 0.45f, 1f);
+    private static readonly V4 ColBad = new(0.95f, 0.40f, 0.38f, 1f);
+    private static readonly V4 ColWarn = new(1f, 0.72f, 0.25f, 1f);
+    private static readonly V4 ColInfo = new(0.45f, 0.75f, 1f, 1f);
+    private static readonly V4 ColSplit = new(0.80f, 0.55f, 1f, 1f);
+    private static readonly V4 ColMuted = new(0.62f, 0.64f, 0.68f, 1f);
+    private static readonly V4 ColCard = new(1f, 1f, 1f, 0.06f);
+
+    private DateTime _confirmHistoryUtc = DateTime.MinValue;
+    private DateTime _confirmGilUtc = DateTime.MinValue;
+    private static readonly TimeSpan ConfirmWindow = TimeSpan.FromSeconds(4);
+    private (string key, int n, bool fr)? _acCacheKey;
+    private (int rounds, double chiSquare, string verdict, V4 color) _acCacheValue;
+    private Dictionary<string, double>? _theoBustCache;
+
+    private string L(string fr, string en) => IsFr ? fr : en;
+
+    // Couleur du conseil selon son type (le texte est deja traduit, on reconnait les mots-cles FR/EN).
+    private static V4 AdviceColor(string advice)
+    {
+        if (advice.Contains("Split", StringComparison.OrdinalIgnoreCase)) return ColSplit;
+        if (advice.Contains("Abandonne", StringComparison.OrdinalIgnoreCase) || advice.Contains("Surrender", StringComparison.OrdinalIgnoreCase)) return ColMuted;
+        if (advice.Contains("Double", StringComparison.OrdinalIgnoreCase)) return ColInfo;
+        if (advice.Contains("Tire", StringComparison.OrdinalIgnoreCase) || advice.StartsWith("Hit", StringComparison.OrdinalIgnoreCase)) return ColGood;
+        return ColWarn; // Reste / Stand
+    }
+
+    private void Section(string title)
+    {
+        ImGui.Spacing();
+        ImGui.TextColored(ColMuted, title.ToUpperInvariant());
+        ImGui.Separator();
+    }
+
+    private void DrawOutcomeBar(string label, double win, double push, double lose)
+    {
+        ImGui.TextColored(ColMuted, label);
+        var w = Math.Max(60f, ImGui.GetContentRegionAvail().X);
+        var h = 12f * _config.FontScale;
+        var p = ImGui.GetCursorScreenPos();
+        var dl = ImGui.GetWindowDrawList();
+        var sum = (float)(win + push + lose);
+        if (sum <= 0f) sum = 1f;
+        var x = p.X;
+        void Seg(double v, V4 c)
+        {
+            var sw = (float)(v / sum) * w;
+            if (sw <= 0.5f) return;
+            dl.AddRectFilled(new V2(x, p.Y), new V2(x + sw, p.Y + h), ImGui.GetColorU32(c), 3f);
+            x += sw;
+        }
+        Seg(win, ColGood * new V4(1f, 1f, 1f, 0.85f));
+        Seg(push, ColMuted * new V4(1f, 1f, 1f, 0.85f));
+        Seg(lose, ColBad * new V4(1f, 1f, 1f, 0.85f));
+        ImGui.Dummy(new V2(w, h));
+        ImGui.TextColored(ColGood, $"{L("Gagne", "Win")} {win:F0}%");
+        ImGui.SameLine();
+        ImGui.TextColored(ColMuted, $"{L("Egal", "Push")} {push:F0}%");
+        ImGui.SameLine();
+        ImGui.TextColored(ColBad, $"{L("Perd", "Lose")} {lose:F0}%");
+    }
+
+    // Bouton destructif en deux temps : un premier clic arme (bouton rouge "Confirmer ?"), le second agit.
+    private bool DangerButton(string label, ref DateTime armedAtUtc)
+    {
+        var armed = DateTime.UtcNow - armedAtUtc < ConfirmWindow;
+        using var c1 = ImRaii.PushColor(ImGuiCol.Button, new V4(0.65f, 0.15f, 0.15f, 1f), armed);
+        var clicked = ImGui.Button((armed ? L("Confirmer ?", "Confirm?") : label) + "##danger" + label);
+        if (!clicked) return false;
+        if (armed) { armedAtUtc = DateTime.MinValue; return true; }
+        armedAtUtc = DateTime.UtcNow;
+        return false;
+    }
+
+    private Dictionary<string, double> TheoBust()
+    {
+        if (_theoBustCache != null) return _theoBustCache;
+        var d = new Dictionary<string, double>();
+        foreach (var cat in new[] { "2", "3", "4", "5", "6", "7", "8", "9", "10", "A" })
+            d[cat] = TheoreticalBustRate(cat);
+        return _theoBustCache = d;
+    }
+
     private void DrawOverlay()
     {
         if (!_overlayVisible) return;
 
         if (_config.WindowPosX >= 0)
-            ImGui.SetNextWindowPos(new System.Numerics.Vector2(_config.WindowPosX, _config.WindowPosY), ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowSize(new System.Numerics.Vector2(_config.WindowSizeX, _config.WindowSizeY), ImGuiCond.FirstUseEver);
+            ImGui.SetNextWindowPos(new V2(_config.WindowPosX, _config.WindowPosY), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new V2(_config.WindowSizeX, _config.WindowSizeY), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSizeConstraints(new V2(260f, 220f), new V2(900f, 1200f));
+        ImGui.SetNextWindowBgAlpha(Math.Clamp(_config.OverlayAlpha, 0.3f, 1f));
 
-        if (ImGui.Begin("Blackjack Advisor", ref _overlayVisible))
+        using var v1 = ImRaii.PushStyle(ImGuiStyleVar.WindowRounding, 8f);
+        using var v2 = ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f);
+        using var v3 = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 5f);
+        using var v4 = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new V2(10f, 10f));
+        using var v5 = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new V2(8f, 6f));
+
+        var flags = _config.LockWindow ? ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoResize : ImGuiWindowFlags.None;
+        if (ImGui.Begin("Blackjack Advisor", ref _overlayVisible, flags))
         {
+            ImGui.SetWindowFontScale(_config.FontScale);
+
             var winPos = ImGui.GetWindowPos();
             var winSize = ImGui.GetWindowSize();
             if (Math.Abs(winPos.X - _config.WindowPosX) > 1f || Math.Abs(winPos.Y - _config.WindowPosY) > 1f ||
@@ -1714,153 +1814,13 @@ public sealed class Plugin : IDalamudPlugin
                 SaveConfig();
             }
 
-            // Toggle de langue, en haut a droite de la fenetre.
-            if (ImGui.Button(T("lang_button")))
-            {
-                _config.Language = IsFr ? "en" : "fr";
-                SaveConfig(force: true);
-            }
+            DrawHeader();
+            DrawDecisionCard();
+            DrawStatsSection();
+            DrawAntiCheatSection();
+            DrawToolsSection();
 
-            var noGameDetected = _lastActivityUtc == DateTime.MinValue ||
-                                  (DateTime.UtcNow - _lastActivityUtc) > InactivityThreshold;
-
-            var sinceBust = DateTime.UtcNow - _justBustedUtc;
-            if (sinceBust < BustFlashDuration)
-            {
-                var pulse = (float)(0.5 + 0.5 * Math.Sin(ImGui.GetTime() * 8.0));
-                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.15f + 0.3f * pulse, 0.15f, 1f), T("bust_alert", _lastKnownBetGil.ToString("N0")));
-                ImGui.Separator();
-            }
-
-            if (noGameDetected)
-            {
-                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.4f, 0.4f, 1f), T("no_game"));
-                ImGui.TextWrapped(T("no_game_detail"));
-                ImGui.Separator();
-            }
-
-            if (_isMyTurn)
-            {
-                var pulse = (float)(0.5 + 0.5 * Math.Sin(ImGui.GetTime() * 4.0));
-                var bannerColor = new System.Numerics.Vector4(0.2f + 0.6f * pulse, 0.85f, 0.2f, 1f);
-                ImGui.TextColored(bannerColor, T("your_turn", _lastTurnPlayer));
-            }
-            else
-            {
-                ImGui.TextColored(new System.Numerics.Vector4(0.7f, 0.7f, 0.7f, 1f), T("current_turn", _lastTurnPlayer));
-            }
-
-            ImGui.Separator();
-            ImGui.Text(T("your_hand", _lastPlayerHand));
-            ImGui.Text(T("total_label", _lastPlayerTotal, T(_lastIsSoft ? "soft" : "hard"), _lastIsPair ? T("pair_suffix") : ""));
-            ImGui.Text(T("dealer_label", _lastDealerCard, _lastDealerValue));
-            if (_lastParseMode == "numerique")
-                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f), T("numeric_warning"));
-
-            ImGui.Text(T("last_bet", _lastKnownBet));
-            if (_config.LastKnownBankBalance.HasValue)
-            {
-                ImGui.TextColored(new System.Numerics.Vector4(0.6f, 0.85f, 1f, 1f), T("bank_balance", _config.LastKnownBankBalance.Value.ToString("N0")));
-            }
-            var netColor = _config.NetGil >= 0
-                ? new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f)
-                : new System.Numerics.Vector4(0.9f, 0.4f, 0.4f, 1f);
-            ImGui.TextColored(netColor, T("net_balance", _config.NetGil >= 0 ? "+" : "", _config.NetGil.ToString("N0")));
-            ImGui.Text(T("rounds_played", _config.RoundsPlayed,
-                _config.RoundsPlayed > 0 ? $"{_config.BustCount} ({100.0 * _config.BustCount / _config.RoundsPlayed:F0}%)" : _config.BustCount.ToString()));
-            ImGui.TextDisabled(T("net_disclaimer"));
-
-            var sessionNetGil = _config.NetGil - _sessionStartNetGil;
-            var sessionRounds = _config.RoundsPlayed - _sessionStartRoundsPlayed;
-            var sessionBust = _config.BustCount - _sessionStartBustCount;
-            var sessionColor = sessionNetGil >= 0
-                ? new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f)
-                : new System.Numerics.Vector4(0.9f, 0.4f, 0.4f, 1f);
-            ImGui.TextColored(sessionColor, T("session_stats", sessionNetGil >= 0 ? "+" : "", sessionNetGil.ToString("N0"), sessionRounds, sessionBust));
-
-            var standOutcome = EstimateOutcome(_lastPlayerTotal, _lastDealerValue);
-            var optimalOutcome = GetOptimalOutcomeCached(_lastPlayerTotal, _lastIsSoft, _lastDealerValue);
-            if (standOutcome.HasValue)
-            {
-                var (win, push, lose) = standOutcome.Value;
-                ImGui.TextColored(win >= 50 ? new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f) : new System.Numerics.Vector4(0.9f, 0.6f, 0.3f, 1f),
-                    T("stand_now", win, push, lose));
-            }
-            if (optimalOutcome.HasValue)
-            {
-                var (win, push, lose) = optimalOutcome.Value;
-                ImGui.TextColored(win >= 50 ? new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f) : new System.Numerics.Vector4(0.9f, 0.6f, 0.3f, 1f),
-                    T("optimal", win, push, lose));
-                ImGui.TextDisabled(T("optimal_note"));
-            }
-
-            ImGui.Separator();
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f), T("advice_label"));
-            ImGui.TextWrapped(!string.IsNullOrEmpty(_lastAdvice) ? _lastAdvice : T("advice_waiting"));
-
-            ImGui.Separator();
-            var dealerKey = CurrentDealerKey;
-            if (ImGui.CollapsingHeader(T("anti_cheat_header", dealerKey)))
-            {
-                var dealerStats = GetOrCreateDealerStats(dealerKey);
-                var (rounds, chiSquare, verdict, color) = AnalyzeDealerBias(dealerStats);
-                ImGui.Text(T("rounds_recorded", rounds));
-                if (rounds > 0)
-                    ImGui.Text(T("chi_square", chiSquare));
-                ImGui.TextColored(color, verdict);
-                ImGui.TextWrapped(T("anti_cheat_note"));
-
-                ImGui.Spacing();
-                ImGui.Text(T("bust_rate_header"));
-                foreach (var cat in new[] { "2", "3", "4", "5", "6", "7", "8", "9", "10", "A" })
-                {
-                    if (!dealerStats.DealerRoundCount.TryGetValue(cat, out var total) || total < 5)
-                        continue;
-                    dealerStats.DealerBustCount.TryGetValue(cat, out var busts);
-                    var observed = 100.0 * busts / total;
-                    var theoretical = TheoreticalBustRate(cat);
-                    var diff = observed - theoretical;
-                    var lineColor = Math.Abs(diff) > 15
-                        ? new System.Numerics.Vector4(1f, 0.5f, 0.3f, 1f)
-                        : new System.Numerics.Vector4(0.8f, 0.8f, 0.8f, 1f);
-                    ImGui.TextColored(lineColor, $"  {cat} : {observed:F0}% / {theoretical:F0}% (n={total})");
-                }
-
-                ImGui.Spacing();
-                if (ImGui.Button(T("export_button")))
-                {
-                    ExportHistoryToCsv();
-                }
-                if (_lastExportPath != null)
-                    ImGui.TextWrapped(T("last_export", _lastExportPath));
-
-                if (ImGui.Button(T("export_session_button")))
-                {
-                    ExportSessionSummary();
-                }
-                if (_lastSessionExportPath != null)
-                    ImGui.TextWrapped(T("last_session_export", _lastSessionExportPath));
-
-                if (ImGui.Button(T("reset_history")))
-                {
-                    dealerStats.DealerUpHistory.Clear();
-                    dealerStats.DealerBustCount.Clear();
-                    dealerStats.DealerRoundCount.Clear();
-                    _lastRecordedDealerValue = null;
-                    SaveConfig(force: true);
-                    Log.Information($"[BlackjackAdvisor] (anti-triche) Historique reinitialise pour \"{dealerKey}\" (y compris la sauvegarde persistante).");
-                }
-
-                ImGui.SameLine();
-                if (ImGui.Button(T("reset_gil")))
-                {
-                    _config.NetGil = 0;
-                    _config.BustCount = 0;
-                    _config.RoundsPlayed = 0;
-                    SaveConfig(force: true);
-                    Log.Information("[BlackjackAdvisor] Suivi gil reinitialise.");
-                }
-            }
+            ImGui.SetWindowFontScale(1f);
         }
         else
         {
@@ -1875,6 +1835,250 @@ public sealed class Plugin : IDalamudPlugin
         if (_configDirty && DateTime.UtcNow - _lastConfigSaveUtc >= ConfigSaveThrottle)
         {
             SaveConfig(force: true);
+        }
+    }
+
+    // Ligne d'etat (partie detectee ou non) + petit selecteur de langue a droite.
+    private void DrawHeader()
+    {
+        var noGame = _lastActivityUtc == DateTime.MinValue || (DateTime.UtcNow - _lastActivityUtc) > InactivityThreshold;
+        ImGui.TextColored(noGame ? ColMuted : ColGood, noGame ? "●  " + L("Aucune partie", "No game") : "●  " + L("Partie detectee", "Game detected"));
+        if (noGame && ImGui.IsItemHovered()) ImGui.SetTooltip(T("no_game") + "\n" + T("no_game_detail"));
+
+        var label = T("lang_button");
+        var bw = ImGui.CalcTextSize(label).X + 16f;
+        ImGui.SameLine(ImGui.GetWindowWidth() - bw - 12f);
+        if (ImGui.SmallButton(label + "##lang"))
+        {
+            _config.Language = IsFr ? "en" : "fr";
+            SaveConfig(force: true);
+        }
+    }
+
+    // Carte principale : tour, conseil en grand, puis ta main contre la carte du croupier et les chances.
+    private void DrawDecisionCard()
+    {
+        var sinceBust = DateTime.UtcNow - _justBustedUtc;
+        if (sinceBust < BustFlashDuration)
+        {
+            var pulse = (float)(0.5 + 0.5 * Math.Sin(ImGui.GetTime() * 8.0));
+            ImGui.TextColored(new V4(1f, 0.15f + 0.3f * pulse, 0.15f, 1f), T("bust_alert", _lastKnownBetGil.ToString("N0")));
+        }
+
+        var noGame = _lastActivityUtc == DateTime.MinValue || (DateTime.UtcNow - _lastActivityUtc) > InactivityThreshold;
+
+        // Tour
+        if (_isMyTurn)
+        {
+            var pulse = (float)(0.5 + 0.5 * Math.Sin(ImGui.GetTime() * 4.0));
+            ImGui.TextColored(new V4(0.25f + 0.5f * pulse, 0.9f, 0.3f, 1f), T("your_turn", _lastTurnPlayer));
+        }
+        else
+        {
+            ImGui.TextColored(ColMuted, T("current_turn", _lastTurnPlayer));
+        }
+
+        // Conseil (le plus important : en haut, grand, colore)
+        var advice = !string.IsNullOrEmpty(_lastAdvice) ? _lastAdvice : T("advice_waiting");
+        var note = T("insurance_note");
+        string? insurance = null;
+        if (advice.StartsWith(note, StringComparison.Ordinal))
+        {
+            insurance = note.Trim();
+            advice = advice.Substring(note.Length);
+        }
+
+        var hasAdvice = !string.IsNullOrEmpty(_lastAdvice);
+        var advColor = hasAdvice ? AdviceColor(advice) : ColMuted;
+        // Pas de child : le fond est dessine a la main pour que la hauteur suive le texte.
+        var p0 = ImGui.GetCursorScreenPos();
+        var availW = ImGui.GetContentRegionAvail().X;
+        var dl = ImGui.GetWindowDrawList();
+        var textTop = ImGui.GetCursorScreenPos().Y;
+        ImGui.SetWindowFontScale(_config.FontScale * 1.55f);
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + availW);
+        ImGui.TextColored(advColor, advice);
+        ImGui.PopTextWrapPos();
+        ImGui.SetWindowFontScale(_config.FontScale);
+        var textBottom = ImGui.GetCursorScreenPos().Y;
+        dl.AddRectFilled(new V2(p0.X - 4f, textTop - 3f), new V2(p0.X + availW + 4f, textBottom + 3f),
+            ImGui.GetColorU32(new V4(advColor.X, advColor.Y, advColor.Z, hasAdvice ? 0.14f : 0.05f)), 6f);
+        dl.AddRectFilled(new V2(p0.X - 4f, textTop - 3f), new V2(p0.X - 1f, textBottom + 3f), ImGui.GetColorU32(advColor), 2f);
+        if (insurance != null)
+            ImGui.TextColored(ColWarn, insurance);
+        if (_lastParseMode == "numerique")
+            ImGui.TextColored(ColWarn, T("numeric_warning"));
+
+        // Ta main / croupier
+        ImGui.Spacing();
+        if (ImGui.BeginTable("##hands", 2, ImGuiTableFlags.SizingStretchSame))
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextColored(ColMuted, L("TOI", "YOU"));
+            ImGui.SetWindowFontScale(_config.FontScale * 1.7f);
+            ImGui.TextColored(_lastPlayerTotal > 21 ? ColBad : new V4(1f, 1f, 1f, 1f), _lastPlayerTotal > 0 ? _lastPlayerTotal.ToString() : "-");
+            ImGui.SetWindowFontScale(_config.FontScale);
+            ImGui.TextColored(ColMuted, $"{T(_lastIsSoft ? "soft" : "hard")}{(_lastIsPair ? T("pair_suffix") : "")}");
+            ImGui.TextColored(ColMuted, _lastPlayerHand);
+
+            ImGui.TableNextColumn();
+            ImGui.TextColored(ColMuted, L("CROUPIER", "DEALER"));
+            ImGui.SetWindowFontScale(_config.FontScale * 1.7f);
+            ImGui.TextColored(new V4(1f, 1f, 1f, 1f), _lastDealerValue > 0 ? _lastDealerValue.ToString() : "-");
+            ImGui.SetWindowFontScale(_config.FontScale);
+            ImGui.TextColored(ColMuted, _lastDealerCard);
+            ImGui.EndTable();
+        }
+
+        // Chances (hit/stand seulement, voir note)
+        if (!noGame || _lastPlayerTotal > 0)
+        {
+            var standOutcome = EstimateOutcome(_lastPlayerTotal, _lastDealerValue);
+            var optimalOutcome = GetOptimalOutcomeCached(_lastPlayerTotal, _lastIsSoft, _lastDealerValue);
+            if (standOutcome.HasValue)
+            {
+                ImGui.Spacing();
+                var (w, pu, l) = standOutcome.Value;
+                DrawOutcomeBar(L("Si tu restes", "If you stand"), w, pu, l);
+            }
+            if (optimalOutcome.HasValue)
+            {
+                ImGui.Spacing();
+                var (w, pu, l) = optimalOutcome.Value;
+                DrawOutcomeBar(L("Avec le meilleur coup (tirer ou rester)", "With the best play (hit or stand)"), w, pu, l);
+                ImGui.TextDisabled(T("optimal_note"));
+            }
+        }
+    }
+
+    private void DrawStatsSection()
+    {
+        if (!ImGui.CollapsingHeader(L("Statistiques", "Statistics"))) return;
+
+        var sessionNetGil = _config.NetGil - _sessionStartNetGil;
+        var sessionRounds = _config.RoundsPlayed - _sessionStartRoundsPlayed;
+        var sessionBust = _config.BustCount - _sessionStartBustCount;
+
+        if (ImGui.BeginTable("##stats", 3, ImGuiTableFlags.SizingStretchProp))
+        {
+            ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthStretch, 1.4f);
+            ImGui.TableSetupColumn(L("Session", "Session"), ImGuiTableColumnFlags.WidthStretch, 1f);
+            ImGui.TableSetupColumn(L("Total", "All time"), ImGuiTableColumnFlags.WidthStretch, 1f);
+            ImGui.TableHeadersRow();
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn(); ImGui.TextUnformatted(L("Bilan (gil)", "Net (gil)"));
+            ImGui.TableNextColumn(); ImGui.TextColored(sessionNetGil >= 0 ? ColGood : ColBad, $"{(sessionNetGil >= 0 ? "+" : "")}{sessionNetGil:N0}");
+            ImGui.TableNextColumn(); ImGui.TextColored(_config.NetGil >= 0 ? ColGood : ColBad, $"{(_config.NetGil >= 0 ? "+" : "")}{_config.NetGil:N0}");
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn(); ImGui.TextUnformatted(L("Manches", "Rounds"));
+            ImGui.TableNextColumn(); ImGui.TextUnformatted(sessionRounds.ToString());
+            ImGui.TableNextColumn(); ImGui.TextUnformatted(_config.RoundsPlayed.ToString());
+
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn(); ImGui.TextUnformatted("Bust");
+            ImGui.TableNextColumn(); ImGui.TextUnformatted(sessionBust.ToString());
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(_config.RoundsPlayed > 0
+                ? $"{_config.BustCount} ({100.0 * _config.BustCount / _config.RoundsPlayed:F0}%)"
+                : _config.BustCount.ToString());
+            ImGui.EndTable();
+        }
+        ImGui.TextDisabled("?");
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(T("net_disclaimer"));
+        ImGui.SameLine();
+        ImGui.TextColored(ColMuted, T("last_bet", _lastKnownBet));
+        if (_config.LastKnownBankBalance.HasValue)
+            ImGui.TextColored(ColInfo, T("bank_balance", _config.LastKnownBankBalance.Value.ToString("N0")));
+    }
+
+    private void DrawAntiCheatSection()
+    {
+        var dealerKey = CurrentDealerKey;
+        if (!ImGui.CollapsingHeader(T("anti_cheat_header", dealerKey))) return;
+
+        var dealerStats = GetOrCreateDealerStats(dealerKey);
+        var cacheKey = (dealerKey, dealerStats.DealerUpHistory.Count, IsFr);
+        if (_acCacheKey == null || !_acCacheKey.Value.Equals(cacheKey))
+        {
+            _acCacheValue = AnalyzeDealerBias(dealerStats); // recalcule seulement quand l'historique change
+            _acCacheKey = cacheKey;
+        }
+        var (rounds, chiSquare, verdict, color) = _acCacheValue;
+
+        ImGui.TextColored(color, verdict);
+        ImGui.TextColored(ColMuted, T("rounds_recorded", rounds));
+        if (rounds > 0)
+            ImGui.TextColored(ColMuted, T("chi_square", chiSquare));
+        ImGui.TextDisabled(T("anti_cheat_note"));
+
+        var theo = TheoBust();
+        if (ImGui.BeginTable("##bust", 4, ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.RowBg))
+        {
+            ImGui.TableSetupColumn(L("Carte", "Card"));
+            ImGui.TableSetupColumn(L("Reel", "Real"));
+            ImGui.TableSetupColumn(L("Theorique", "Expected"));
+            ImGui.TableSetupColumn("n");
+            ImGui.TableHeadersRow();
+            foreach (var cat in new[] { "2", "3", "4", "5", "6", "7", "8", "9", "10", "A" })
+            {
+                if (!dealerStats.DealerRoundCount.TryGetValue(cat, out var total) || total < 5)
+                    continue;
+                dealerStats.DealerBustCount.TryGetValue(cat, out var busts);
+                var observed = 100.0 * busts / total;
+                var theoretical = theo.GetValueOrDefault(cat);
+                var lineColor = Math.Abs(observed - theoretical) > 15 ? ColWarn : new V4(0.85f, 0.85f, 0.85f, 1f);
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn(); ImGui.TextColored(lineColor, cat);
+                ImGui.TableNextColumn(); ImGui.TextColored(lineColor, $"{observed:F0}%");
+                ImGui.TableNextColumn(); ImGui.TextColored(lineColor, $"{theoretical:F0}%");
+                ImGui.TableNextColumn(); ImGui.TextColored(ColMuted, total.ToString());
+            }
+            ImGui.EndTable();
+        }
+    }
+
+    private void DrawToolsSection()
+    {
+        if (!ImGui.CollapsingHeader(L("Reglages et outils", "Settings and tools"))) return;
+
+        var alpha = _config.OverlayAlpha;
+        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.55f);
+        if (ImGui.SliderFloat(L("Opacite", "Opacity") + "##alpha", ref alpha, 0.3f, 1f, "%.2f")) { _config.OverlayAlpha = alpha; SaveConfig(); }
+        var fs = _config.FontScale;
+        ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.55f);
+        if (ImGui.SliderFloat(L("Taille du texte", "Text size") + "##fs", ref fs, 0.8f, 1.6f, "%.2f")) { _config.FontScale = fs; SaveConfig(); }
+        var lk = _config.LockWindow;
+        if (ImGui.Checkbox(L("Verrouiller la fenetre (position et taille)", "Lock the window (position and size)") + "##lock", ref lk)) { _config.LockWindow = lk; SaveConfig(force: true); }
+
+        ImGui.Spacing();
+        if (ImGui.Button(T("export_button"))) ExportHistoryToCsv();
+        if (_lastExportPath != null) ImGui.TextDisabled(T("last_export", _lastExportPath));
+        if (ImGui.Button(T("export_session_button"))) ExportSessionSummary();
+        if (_lastSessionExportPath != null) ImGui.TextDisabled(T("last_session_export", _lastSessionExportPath));
+
+        // Zone dangereuse, separee du reste : chaque remise a zero demande une confirmation.
+        Section(L("Zone dangereuse", "Danger zone"));
+        var dealerKey = CurrentDealerKey;
+        if (DangerButton(T("reset_history"), ref _confirmHistoryUtc))
+        {
+            var dealerStats = GetOrCreateDealerStats(dealerKey);
+            dealerStats.DealerUpHistory.Clear();
+            dealerStats.DealerBustCount.Clear();
+            dealerStats.DealerRoundCount.Clear();
+            _lastRecordedDealerValue = null;
+            SaveConfig(force: true);
+            Log.Information($"[BlackjackAdvisor] (anti-triche) Historique reinitialise pour \"{dealerKey}\" (y compris la sauvegarde persistante).");
+        }
+        if (DangerButton(T("reset_gil"), ref _confirmGilUtc))
+        {
+            _config.NetGil = 0;
+            _config.BustCount = 0;
+            _config.RoundsPlayed = 0;
+            SaveConfig(force: true);
+            Log.Information("[BlackjackAdvisor] Suivi gil reinitialise.");
         }
     }
 }

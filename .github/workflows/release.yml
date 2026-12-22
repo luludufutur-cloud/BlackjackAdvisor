@@ -1,0 +1,48 @@
+name: Release
+# Each push that changes the plugin builds it and publishes a release named after <Version> in BlackjackAdvisor.csproj.
+# The asset is always named BlackjackAdvisor.zip (the pluginmaster points to releases/latest/download/BlackjackAdvisor.zip).
+on:
+  push:
+    branches: [main]
+    paths: ['*.cs', '*.csproj', '*.json', '.github/workflows/release.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = ([xml](Get-Content BlackjackAdvisor.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+          $j = (Get-Content BlackjackAdvisor.json -Raw | ConvertFrom-Json).AssemblyVersion
+          if ($j -ne "$v.0") { throw "AssemblyVersion ($j) does not match Version ($v)" }
+          "v=$v" >> $env:GITHUB_OUTPUT
+      - name: Get Dalamud
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://goatcorp.github.io/dalamud-distrib/latest.zip -OutFile latest-dalamud.zip
+          Expand-Archive latest-dalamud.zip -DestinationPath "$env:RUNNER_TEMP/dalamud"
+          "DALAMUD_HOME=$env:RUNNER_TEMP/dalamud" >> $env:GITHUB_ENV
+      - name: Build
+        run: dotnet build BlackjackAdvisor.csproj -c Release -p:RestoreLockedMode=false
+      - name: Zip
+        shell: pwsh
+        run: |
+          $z = Get-ChildItem -Path bin -Recurse -Filter latest.zip | Select-Object -First 1
+          if (-not $z) { throw "latest.zip not found" }
+          Copy-Item $z.FullName BlackjackAdvisor.zip
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v${{ steps.ver.outputs.v }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) { gh release upload $tag BlackjackAdvisor.zip --clobber }
+          else { gh release create $tag BlackjackAdvisor.zip --target ${{ github.sha }} --title $tag --notes "Automatic build" }

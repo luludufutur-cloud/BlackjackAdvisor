@@ -57,6 +57,11 @@ public class Configuration : IPluginConfiguration
 
     public bool OverlayVisible { get; set; } = true;
 
+    // Reglages d'affichage de l'overlay.
+    public float OverlayAlpha { get; set; } = 0.92f;   // opacite du fond (0.3 - 1)
+    public float FontScale { get; set; } = 1.0f;       // taille du texte (0.8 - 1.6)
+    public bool LockWindow { get; set; } = false;      // verrouille position et taille
+
     // Suivi des gils, cumule entre les sessions. NetGil = somme des gains moins les mises
     // perdues (bust/loss). Hypothese sur "amount" dans les messages de resultat : c'est le
     // PROFIT gagne (pas le total rendu) - deduit du fait qu'un gain normal (non blackjack)
