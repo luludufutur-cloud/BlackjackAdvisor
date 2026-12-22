@@ -75,6 +75,14 @@ public class Configuration : IPluginConfiguration
     // bien plus fiable que l'estimation NetGil deduite des lignes de resultat.
     public long? LastKnownBankBalance { get; set; } = null;
 
+    // Boutons d'envoi dans le chat (un clic = une commande). Le prefixe choisit le canal (/p = groupe).
+    public bool ShowActionButtons { get; set; } = true;
+    public string ChatPrefix { get; set; } = "/p ";
+    public string HitText { get; set; } = "hit";
+    public string StandText { get; set; } = "stand";
+    public string DoubleText { get; set; } = "dd";
+    public string SplitText { get; set; } = "split";
+
     // Langue de l'interface : "fr" ou "en".
     public string Language { get; set; } = "fr";
 }

@@ -2094,6 +2094,7 @@ public sealed partial class Plugin : IDalamudPlugin
         dl.AddRectFilled(new V2(p0.X - 4f, textTop - 3f), new V2(p0.X - 1f, textBottom + 3f), ImGui.GetColorU32(advColor), 2f);
         if (insurance != null)
             ImGui.TextColored(ColWarn, insurance);
+        DrawActionButtons();
         if (_lastParseMode == "numerique")
             ImGui.TextColored(ColWarn, T("numeric_warning"));
 
@@ -2240,6 +2241,21 @@ public sealed partial class Plugin : IDalamudPlugin
         if (ImGui.SliderFloat(L("Taille du texte", "Text size") + "##fs", ref fs, 0.8f, 1.6f, "%.2f")) { _config.FontScale = fs; SaveConfig(); }
         var lk = _config.LockWindow;
         if (ImGui.Checkbox(L("Verrouiller la fenetre (position et taille)", "Lock the window (position and size)") + "##lock", ref lk)) { _config.LockWindow = lk; SaveConfig(force: true); }
+
+        ImGui.Spacing();
+        var sab = _config.ShowActionButtons;
+        if (ImGui.Checkbox(L("Boutons d'envoi dans le chat", "Chat send buttons") + "##sab", ref sab)) { _config.ShowActionButtons = sab; SaveConfig(force: true); }
+        void TextSetting(string label, string id, Func<string> get, Action<string> set)
+        {
+            var v = get();
+            ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.4f);
+            if (ImGui.InputText(label + "##" + id, ref v, 32)) { set(v); SaveConfig(); }
+        }
+        TextSetting(L("Canal (prefixe)", "Channel (prefix)"), "pfx", () => _config.ChatPrefix, v => _config.ChatPrefix = v);
+        TextSetting(L("Mot : tirer", "Word: hit"), "wh", () => _config.HitText, v => _config.HitText = v);
+        TextSetting(L("Mot : rester", "Word: stand"), "ws", () => _config.StandText, v => _config.StandText = v);
+        TextSetting(L("Mot : doubler", "Word: double"), "wd", () => _config.DoubleText, v => _config.DoubleText = v);
+        TextSetting(L("Mot : split", "Word: split"), "wsp", () => _config.SplitText, v => _config.SplitText = v);
 
         ImGui.Spacing();
         if (ImGui.Button(T("export_button"))) ExportHistoryToCsv();
