@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
 namespace BlackjackAdvisor.Solving;
 
 /// <summary>One row of the strategy chart (a player hand) plus how to evaluate it.</summary>
