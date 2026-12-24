@@ -4,7 +4,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: ['*.cs', '*.csproj', '*.json', '.github/workflows/release.yml']
+    paths: ['**/*.cs', '*.cs', '*.csproj', '*.json', '.github/workflows/release.yml']
 permissions:
   contents: write
 jobs:
