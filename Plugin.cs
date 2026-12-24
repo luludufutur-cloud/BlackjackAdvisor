@@ -344,7 +344,7 @@ public sealed partial class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw += DrawOverlay;
         PluginInterface.UiBuilder.Draw += DrawToolsWindow;
         PluginInterface.UiBuilder.OpenMainUi += ShowOverlay;
-        PluginInterface.UiBuilder.OpenConfigUi += ShowOverlay;
+        PluginInterface.UiBuilder.OpenConfigUi += ShowTools;
         CommandManager.AddHandler("/bj", new CommandInfo(OnCommand)
         {
             HelpMessage = "Affiche/masque l'overlay Blackjack Advisor. | Show/hide the Blackjack Advisor overlay."
@@ -367,7 +367,7 @@ public sealed partial class Plugin : IDalamudPlugin
         _simCts?.Cancel();
         CommandManager.RemoveHandler("/bjtools");
         PluginInterface.UiBuilder.OpenMainUi -= ShowOverlay;
-        PluginInterface.UiBuilder.OpenConfigUi -= ShowOverlay;
+        PluginInterface.UiBuilder.OpenConfigUi -= ShowTools;
         CommandManager.RemoveHandler("/bj");
         CommandManager.RemoveHandler("/bjdiag");
         SaveConfig(force: true);
@@ -376,6 +376,8 @@ public sealed partial class Plugin : IDalamudPlugin
     // Appele quand le joueur clique sur "Ouvrir"/l'icone d'engrenage du plug-in dans /xlplugins.
     // Ce plug-in n'a qu'une seule fenetre (l'overlay), donc les deux boutons font la meme chose :
     // s'assurer qu'elle est visible.
+    private void ShowTools() { _toolsVisible = true; }
+
     private void ShowOverlay()
     {
         _overlayVisible = true;
@@ -2033,7 +2035,11 @@ public sealed partial class Plugin : IDalamudPlugin
         if (noGame && ImGui.IsItemHovered()) ImGui.SetTooltip(T("no_game") + "\n" + T("no_game_detail"));
 
         var label = T("lang_button");
+        var toolsLabel = L("Outils", "Tools");
         var bw = ImGui.CalcTextSize(label).X + 16f;
+        var tw = ImGui.CalcTextSize(toolsLabel).X + 16f;
+        ImGui.SameLine(ImGui.GetWindowWidth() - bw - tw - 20f);
+        if (ImGui.SmallButton(toolsLabel + "##hdrtools")) _toolsVisible = !_toolsVisible;
         ImGui.SameLine(ImGui.GetWindowWidth() - bw - 12f);
         if (ImGui.SmallButton(label + "##lang"))
         {
