@@ -24,6 +24,44 @@ public class DealerStats
     public Dictionary<string, int> DealerBustCount { get; set; } = new();
 }
 
+// Une manche (ou main) enregistree dans le journal : montant signe en gil.
+[Serializable]
+public class RoundLogEntry
+{
+    public DateTime Time { get; set; } = DateTime.Now;
+    public long Amount { get; set; }                  // + gain / - perte
+    public string Kind { get; set; } = "hand";        // "hand" (manche) ou "adjust" (depot/retrait, hors stats)
+    public string Outcome { get; set; } = "";         // win, loss, bust, push, blackjack, manual
+    public string Dealer { get; set; } = "";
+}
+
+// Session terminee (historique).
+[Serializable]
+public class SessionRecord
+{
+    public DateTime Start { get; set; }
+    public DateTime End { get; set; }
+    public long Net { get; set; }
+    public long Adjustments { get; set; }
+    public int Rounds { get; set; }
+    public int Wins { get; set; }
+    public int Losses { get; set; }
+    public long BiggestWin { get; set; }
+    public long BiggestLoss { get; set; }
+}
+
+// Motifs de detection du chat, modifiables dans l'interface (regex .NET, insensibles a la casse).
+[Serializable]
+public class ChatPatterns
+{
+    public string PromptWords { get; set; } = "hit, stand";                       // mots qui marquent "c'est a toi de jouer"
+    public string TurnPattern { get; set; } = @"(?<name>[^=\[\]<>]+?)['\u2019]s\s+turn\b";   // bandeau de tour, groupe "name"
+    public string DealerHandPattern { get; set; } = @"['\u2019]s\s+hand\b";       // debut de la main du croupier dans une ligne
+    public string WinLabel { get; set; } = "Win";
+    public string LoseLabel { get; set; } = "Lose";
+    public string PushLabel { get; set; } = "Push";
+}
+
 // Sauvegarde persistante entre les sessions (fichier JSON gere par Dalamud, stocke dans le
 // dossier de config du plug-in). C'est ce qui permet a l'analyse anti-triche de s'affiner
 // jour apres jour au lieu de repartir de zero a chaque relance du jeu.
@@ -82,6 +120,19 @@ public class Configuration : IPluginConfiguration
     public string StandText { get; set; } = "stand";
     public string DoubleText { get; set; } = "dd";
     public string SplitText { get; set; } = "split";
+
+    // Journal des manches (annulable), sessions, mode du suivi de banque : "auto", "confirm" ou "off".
+    public List<RoundLogEntry> RoundLog { get; set; } = new();
+    public DateTime SessionStart { get; set; } = DateTime.MinValue;
+    public List<SessionRecord> Sessions { get; set; } = new();
+    public string BankMode { get; set; } = "auto";
+    public ChatPatterns Patterns { get; set; } = new();
+
+    // Simulation
+    public string SimBet { get; set; } = "500k";
+    public string SimBank { get; set; } = "5m";
+    public int SimRounds { get; set; } = 100000;
+    public bool SimStopOnRuin { get; set; } = true;
 
     // Langue de l'interface : "fr" ou "en".
     public string Language { get; set; } = "fr";

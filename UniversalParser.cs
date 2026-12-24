@@ -59,9 +59,9 @@ public sealed partial class Plugin
     private readonly HashSet<int> _uHandsSeen = new();
     private readonly HashSet<int> _uHandDouble = new();
     private static readonly Regex UHandIdxRx = new(@"\((?<n>\d+)(?:st|nd|rd|th)\s+hand\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex UWinRx = new(@"Win:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ULoseRx = new(@"Lose:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex UPushRx = new(@"Push:\s*(?<l>[^\u2191\u2193\u2192<|]*)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private Regex UWinRx = null!;
+    private Regex ULoseRx = null!;
+    private Regex UPushRx = null!;
     private static readonly Regex UDealerEndRx = new(@"Devil\s+(?:has\s+)?(?<k>finished|busted)\s+with.*?Total:?\s*(?<v>\d{1,2})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private bool InNameList(string list)
@@ -195,8 +195,32 @@ public sealed partial class Plugin
 
     private Addressee _uniTurnOwner = Addressee.Unknown;
     private DateTime _uniTurnAt = DateTime.MinValue;
-    private static readonly Regex UniTurnRegex = new(@"(?<name>[^=\[\]<>]+?)['\u2019]s\s+turn\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex UniPossHandRegex = new(@"['\u2019]s\s+hand\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private Regex UniTurnRegex = null!;
+    private Regex UniPossHandRegex = null!;
+    private string[] _uPromptWords = { "hit", "stand" };
+    public readonly Dictionary<string, string> PatternErrors = new();
+
+    // (Re)compile les motifs de detection a partir de la configuration. Une erreur de regex garde le motif par defaut.
+    public void RebuildPatterns()
+    {
+        var pt = _config.Patterns ??= new ChatPatterns();
+        PatternErrors.Clear();
+        var def = new ChatPatterns();
+        Regex Compile(string key, string pattern, string fallback)
+        {
+            try { return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); }
+            catch (Exception e) { PatternErrors[key] = e.Message; return new Regex(fallback, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); }
+        }
+        string Lbl(string v, string d) => Regex.Escape(string.IsNullOrWhiteSpace(v) ? d : v.Trim());
+        const string list = @":\s*(?<l>[^\u2191\u2193\u2192<|]*)";
+        UniTurnRegex = Compile("TurnPattern", pt.TurnPattern, def.TurnPattern);
+        UniPossHandRegex = Compile("DealerHandPattern", pt.DealerHandPattern, def.DealerHandPattern);
+        UWinRx = Compile("WinLabel", Lbl(pt.WinLabel, "Win") + list, "Win" + list);
+        ULoseRx = Compile("LoseLabel", Lbl(pt.LoseLabel, "Lose") + list, "Lose" + list);
+        UPushRx = Compile("PushLabel", Lbl(pt.PushLabel, "Push") + list, "Push" + list);
+        var words = (pt.PromptWords ?? "").Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        _uPromptWords = words.Length > 0 ? words : new[] { "hit", "stand" };
+    }
     private (int total, bool soft, string hand, int cards, DateTime at)? _uniPlayerCtx;
     private (int value, string card, DateTime at)? _uniDealerCtx;
     private static readonly TimeSpan UniCtxLifetime = TimeSpan.FromSeconds(120);
@@ -232,7 +256,7 @@ public sealed partial class Plugin
         return new string(chars).Trim();
     }
 
-    private static bool IsPromptLine(string text) => UniHitRegex.IsMatch(text) && UniStandRegex.IsMatch(text);
+    private bool IsPromptLine(string text) => _uPromptWords.All(w => Regex.IsMatch(text, @"\b" + Regex.Escape(w) + @"\b", RegexOptions.IgnoreCase));
 
     // ----- Point d'entree : remplace l'abonnement direct a l'ancienne methode -----
     private void OnChatMessage(IHandleableChatMessage chatMessage)

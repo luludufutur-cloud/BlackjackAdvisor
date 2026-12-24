@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <AssemblyName>BlackjackAdvisor</AssemblyName>
-    <Version>2.4.0</Version>
+    <Version>2.5.0</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>Overlay d'aide de decision pour parties de blackjack organisees en chat FFXIV.</Description>
   </PropertyGroup>

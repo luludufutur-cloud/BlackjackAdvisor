@@ -12,6 +12,7 @@ namespace BlackjackAdvisor;
 public sealed partial class Plugin
 {
     private StrategyTable? _devilTable;
+    private GameConfig? _devilCfg;
     private bool _devilTableBuilding;
 
     private void EnsureDevilTable()
@@ -39,6 +40,7 @@ public sealed partial class Plugin
                     AllowSurrenderOnSplits = false,
                     Enable777 = false,
                 };
+                _devilCfg = cfg;
                 _devilTable = StrategyTable.Build(cfg);
                 Log.Information($"[BlackjackAdvisor] Strategie exacte prete (avantage joueur {_devilTable.Edge * 100:F2} %).");
             }

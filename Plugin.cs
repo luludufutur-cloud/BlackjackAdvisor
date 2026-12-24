@@ -334,17 +334,24 @@ public sealed partial class Plugin : IDalamudPlugin
         MergeDealerStatsByNormalizedName();
 
         _sessionStartNetGil = _config.NetGil;
+        RebuildPatterns();
+        if (_config.SessionStart == DateTime.MinValue) _config.SessionStart = DateTime.Now;
         EnsureDevilTable();
         _sessionStartRoundsPlayed = _config.RoundsPlayed;
         _sessionStartBustCount = _config.BustCount;
 
         ChatGui.ChatMessage += OnChatMessage;
         PluginInterface.UiBuilder.Draw += DrawOverlay;
+        PluginInterface.UiBuilder.Draw += DrawToolsWindow;
         PluginInterface.UiBuilder.OpenMainUi += ShowOverlay;
         PluginInterface.UiBuilder.OpenConfigUi += ShowOverlay;
         CommandManager.AddHandler("/bj", new CommandInfo(OnCommand)
         {
             HelpMessage = "Affiche/masque l'overlay Blackjack Advisor. | Show/hide the Blackjack Advisor overlay."
+        });
+        CommandManager.AddHandler("/bjtools", new CommandInfo((_, _) => _toolsVisible = !_toolsVisible)
+        {
+            HelpMessage = "Ouvre les outils : banque, sessions, detection du chat, simulation. | Opens the tools window."
         });
         CommandManager.AddHandler("/bjdiag", new CommandInfo(OnDiagCommand)
         {
@@ -356,6 +363,9 @@ public sealed partial class Plugin : IDalamudPlugin
     {
         ChatGui.ChatMessage -= OnChatMessage;
         PluginInterface.UiBuilder.Draw -= DrawOverlay;
+        PluginInterface.UiBuilder.Draw -= DrawToolsWindow;
+        _simCts?.Cancel();
+        CommandManager.RemoveHandler("/bjtools");
         PluginInterface.UiBuilder.OpenMainUi -= ShowOverlay;
         PluginInterface.UiBuilder.OpenConfigUi -= ShowOverlay;
         CommandManager.RemoveHandler("/bj");
@@ -1143,31 +1153,17 @@ public sealed partial class Plugin : IDalamudPlugin
         return long.TryParse(digitsOnly, out var val) ? val * multiplier : 0;
     }
 
+    // Point d'entree unique des resultats de manche (toutes les regles de croupier y passent).
     private void HandleMyRoundResult(string outcome, string? amountRaw)
     {
-        _config.RoundsPlayed++;
-
-        switch (outcome.ToLowerInvariant())
+        var o = outcome.ToLowerInvariant();
+        long delta = o switch
         {
-            case "bust":
-                _justBustedUtc = DateTime.UtcNow;
-                _config.BustCount++;
-                _config.NetGil -= _lastKnownBetGil;
-                Log.Information($"[BlackjackAdvisor] TU AS BUST ! Mise perdue : {_lastKnownBetGil} gil");
-                break;
-            case "loss":
-                _config.NetGil -= _lastKnownBetGil;
-                break;
-            case "win":
-            case "blackjack":
-                var profit = amountRaw != null ? ParseGilAmount(amountRaw) : _lastKnownBetGil;
-                _config.NetGil += profit;
-                break;
-            case "push":
-                break;
-        }
-
-        SaveConfig(force: true);
+            "bust" or "loss" => -_lastKnownBetGil,
+            "win" or "blackjack" => amountRaw != null ? ParseGilAmount(amountRaw) : _lastKnownBetGil,
+            _ => 0,
+        };
+        SubmitRound(o, delta);
     }
 
     private string ComposeAdvice(int total, int dealerValue, bool isSoft, bool isPair, string? pairRank, bool allowSurrender, bool allowInsurance)
@@ -2180,6 +2176,16 @@ public sealed partial class Plugin : IDalamudPlugin
                 : _config.BustCount.ToString());
             ImGui.EndTable();
         }
+        if (_pendingRounds.Count > 0)
+        {
+            var pe = _pendingRounds[0];
+            ImGui.TextColored(pe.Amount >= 0 ? ColGood : ColBad, $"{L("Manche detectee", "Detected round")} : {pe.Outcome} {Signed(pe.Amount)}");
+            ImGui.SameLine(); if (ImGui.SmallButton(L("Valider", "Accept") + "##ovacc")) AcceptPending(0);
+            ImGui.SameLine(); if (ImGui.SmallButton(L("Ignorer", "Skip") + "##ovskp")) _pendingRounds.RemoveAt(0);
+        }
+        if (_config.RoundLog.Count > 0 && ImGui.SmallButton(L("Annuler la derniere manche", "Undo last round") + "##ovundo")) UndoLastRound();
+        ImGui.SameLine();
+        if (ImGui.SmallButton(L("Outils", "Tools") + "##ovtools")) _toolsVisible = !_toolsVisible;
         ImGui.TextDisabled("?");
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(T("net_disclaimer"));
         ImGui.SameLine();
