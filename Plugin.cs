@@ -334,6 +334,7 @@ public sealed partial class Plugin : IDalamudPlugin
         MergeDealerStatsByNormalizedName();
 
         _sessionStartNetGil = _config.NetGil;
+        EnsureDevilTable();
         _sessionStartRoundsPlayed = _config.RoundsPlayed;
         _sessionStartBustCount = _config.BustCount;
 
@@ -1486,7 +1487,11 @@ public sealed partial class Plugin : IDalamudPlugin
 
         // Regle "5-Card Charlie" du croupier The Devil : 5 cartes sans bust = victoire x2.5. A partir de
         // 3 cartes, le calcul exact (tirer ou rester) en tient compte.
-        if ((_devilMode || _charlieMode) && ranks.Count >= 3 && total <= 21 && finalDealerValue > 0)
+        if ((_devilMode || _charlieMode) && total <= 21 && finalDealerValue > 0 && SolverAdvice(ranks, finalDealerValue, pairRank) is { } solved)
+        {
+            _lastAdvice = solved;
+        }
+        else if ((_devilMode || _charlieMode) && ranks.Count >= 3 && total <= 21 && finalDealerValue > 0)
         {
             var (hit, evHit, evStand) = CharlieDecision(ranks, finalDealerValue, _charlieMult);
             _lastAdvice = hit ? T("charlie_hit", _charlieMult.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)) : TranslateAdvice(AdviceKind.Stand, null);
