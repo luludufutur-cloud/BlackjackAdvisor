@@ -79,7 +79,7 @@ public sealed partial class Plugin
         }
     }
 
-    private void StartCaptureTest(int delaySeconds, int count)
+    private void StartCaptureTest(int delaySeconds, int count, int intervalSeconds = 4)
     {
         if (_capBusy) return;
         _capBusy = true;
@@ -97,7 +97,7 @@ public sealed partial class Plugin
                 {
                     last = CaptureGameWindow(Path.Combine(dir, $"cap_{DateTime.Now:HHmmss}_{i + 1}.bmp"));
                     if (!last.StartsWith("OK")) break;
-                    if (i < count - 1) await Task.Delay(4000);
+                    if (i < count - 1) await Task.Delay(intervalSeconds * 1000);
                 }
                 _capStatus = last;
             }
@@ -114,7 +114,9 @@ public sealed partial class Plugin
         if (ImGui.Button(L("Capturer dans 5 s (1 image)", "Capture in 5 s (1 image)") + "##cap1")) StartCaptureTest(5, 1);
         ImGui.SameLine();
         if (ImGui.Button(L("Capturer dans 5 s (4 images)", "Capture in 5 s (4 images)") + "##cap4")) StartCaptureTest(5, 4);
+        if (ImGui.Button(L("Session : 30 images, 1 toutes les 6 s (3 min)", "Session: 30 images, one every 6 s (3 min)") + "##cap30")) StartCaptureTest(5, 30, 6);
         if (_capBusy) ImGui.EndDisabled();
+        ImGui.TextDisabled(L("Pendant la session, joue normalement (poker ou blackjack). Chaque image pese ~8 Mo.", "During the session, play normally (poker or blackjack). Each image is ~8 MB."));
         if (_capStatus.Length > 0) ImGui.TextWrapped(_capStatus);
     }
 }
