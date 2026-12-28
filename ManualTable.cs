@@ -73,7 +73,7 @@ public sealed partial class Plugin
             Chk(L("Blackjack paye 3:2", "Blackjack pays 3:2"), true, _config.ManBj32, v => _config.ManBj32 = v);
             Chk(L("5 cartes sans bust = gagne", "5 cards without bust wins"), true, _config.ManCharlie, v => _config.ManCharlie = v);
             Chk(L("Croupier reste sur 17 mou", "Dealer stands on soft 17"), false, _config.ManSoftStand, v => _config.ManSoftStand = v);
-            Chk(L("Double autorise", "Double allowed"), false, _config.ManDouble, v => _config.ManDouble = v);
+            Chk(L("Double autorise", "Double allowed"), true, _config.ManDouble, v => _config.ManDouble = v);
             Chk(L("Double apres split", "Double after split"), false, _config.ManDoubleSplit, v => _config.ManDoubleSplit = v);
             Chk(L("Abandon (surrender)", "Surrender"), false, _config.ManSurrender, v => _config.ManSurrender = v);
             var ms = _config.ManMaxSplits;
