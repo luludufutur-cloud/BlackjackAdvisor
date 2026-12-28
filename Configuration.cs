@@ -129,6 +129,15 @@ public class Configuration : IPluginConfiguration
     public ChatPatterns Patterns { get; set; } = new();
 
     // Simulation
+    // Table manuelle (blackjack integre a GrabbySlappy : regles lues a l'ecran, le reste a verifier)
+    public bool ManBj32 { get; set; } = true;          // blackjack paye 3:2 (imprime sur la table)
+    public bool ManCharlie { get; set; } = true;       // "5 cards win"
+    public bool ManSoftStand { get; set; } = true;     // le croupier reste sur 17 mou (a verifier)
+    public bool ManDouble { get; set; } = true;        // double autorise (a verifier)
+    public bool ManDoubleSplit { get; set; } = true;   // double apres split (a verifier)
+    public int ManMaxSplits { get; set; } = 3;         // splits max (a verifier)
+    public bool ManSurrender { get; set; } = false;    // abandon (a verifier)
+
     public string SimBet { get; set; } = "500k";
     public string SimBank { get; set; } = "5m";
     public int SimRounds { get; set; } = 100000;

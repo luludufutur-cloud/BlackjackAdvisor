@@ -36,6 +36,7 @@ public sealed partial class Plugin
         {
             if (ImGui.BeginTabBar("##bjtabs"))
             {
+                if (ImGui.BeginTabItem(L("Table manuelle", "Manual table"))) { DrawManualTab(); ImGui.EndTabItem(); }
                 if (ImGui.BeginTabItem(L("Banque", "Bank"))) { DrawBankTab(); ImGui.EndTabItem(); }
                 if (ImGui.BeginTabItem("Sessions")) { DrawSessionsTab(); ImGui.EndTabItem(); }
                 if (ImGui.BeginTabItem(L("Detection du chat", "Chat detection"))) { DrawPatternsTab(); ImGui.EndTabItem(); }
